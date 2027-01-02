@@ -212,7 +212,14 @@ def merge_agy(q: dict, default_pool: str, now: float) -> None:
         if not isinstance(reset, (int, float)):
             secs = v.get("reset_in_seconds")
             reset = now + float(secs) if isinstance(secs, (int, float)) else None
-        pools.setdefault(pool, {})[win] = {"remaining_fraction": max(0.0, min(1.0, float(rf))),
+        rf_val = max(0.0, min(1.0, float(rf)))
+        # 休眠旧会话在刷新前可能上报已过期窗口（reset_in_seconds <= 0 且非空置 100%）：不覆盖当前活跃未来周期
+        if isinstance(reset, (int, float)) and reset <= now + 5 and rf_val < 0.999:
+            prev = pools.get(pool, {}).get(win)
+            prev_reset = prev.get("reset_at") if isinstance(prev, dict) else None
+            if isinstance(prev_reset, (int, float)) and prev_reset > now + 30:
+                continue
+        pools.setdefault(pool, {})[win] = {"remaining_fraction": rf_val,
                                            "reset_at": reset, "recorded_at": now}
     write_json(out_path(tool), {"pools": pools, "updated_at": now})
 
@@ -777,6 +784,18 @@ def selftest() -> None:
         run_as_statusline("agy", {"model": {"id": "gemini-3.8-flash"}, "quota": {"gemini-5h": {"remaining_fraction": 0.9}}})
         pools = read_json(out_path("agy"), {})["pools"]
         assert "5h" in pools["3p"] and abs(pools["gemini"]["5h"]["remaining_fraction"] - 0.9) < 1e-9
+        # 休眠过期快照（reset_in_seconds <= 0 且 remaining < 0.999）不得覆盖已存在的未来活跃窗口
+        run_as_statusline("agy", {"model": {"id": "gemini-3.8-flash"},
+                                  "quota": {"gemini-5h": {"remaining_fraction": 0.94, "reset_in_seconds": 14400}}})
+        run_as_statusline("agy", {"model": {"id": "gemini-3.8-flash"},
+                                  "quota": {"gemini-5h": {"remaining_fraction": 0.12, "reset_in_seconds": 0}}})
+        pools = read_json(out_path("agy"), {})["pools"]
+        assert abs(pools["gemini"]["5h"]["remaining_fraction"] - 0.94) < 1e-9, "过期快照不应覆盖未来活跃 5h 窗口"
+        # 服务端同周期回充（weekly 从 0.4 回充到 0.76）必须正常更新
+        run_as_statusline("agy", {"model": {"id": "gemini-3.8-flash"},
+                                  "quota": {"gemini-weekly": {"remaining_fraction": 0.76, "reset_in_seconds": 86400}}})
+        pools = read_json(out_path("agy"), {})["pools"]
+        assert abs(pools["gemini"]["weekly"]["remaining_fraction"] - 0.76) < 1e-9, "同周期回充必须更新 weekly"
         assert uninstall("agy") == "uninstalled" and "statusLine" not in load_settings(apath)
 
         # 3. 用户配置不是合法 JSON：拒绝接管，原文件一个字节不动

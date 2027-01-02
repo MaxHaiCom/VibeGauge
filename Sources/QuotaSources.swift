@@ -529,8 +529,8 @@ extension ProcessScanner {
     }
 
     /// Gemini（Antigravity）：两个池 gemini / 3p，各有 5h 与周窗口。
-    /// 两个来源同一格式，逐个窗口取记录较新的：VibeGauge 自带桥接写 ~/.config/vibegauge/agy-quota.json；
-    /// 装了 agy-hud 的写 ~/.cache/agy-hud/quota_cache.json（它会删掉已过期的窗口，桥接不删，过期由这里当 0%）。
+    /// 主来源为 VibeGauge 自带桥接 ~/.config/vibegauge/agy-quota.json；
+    /// 装了 agy-hud 的 ~/.cache/agy-hud/quota_cache.json 仅作缺失 / 过期或明显更新（>10s）时的兜底，避免同次写入竞态反压主源。
     /// Kimi Code 用量：官方本机服务 `kimi web` 的 GET /api/v1/oauth/usage（token 在 ~/.kimi-code/server.token，
     /// 只发往 127.0.0.1）。没开 kimi web 就读不到 —— 如实说，不猜。
     func readKimiQuota() -> (fiveHour: QuotaWindow?, week: QuotaWindow?, month: QuotaWindow?, tier: String, note: String, extra: String) {
@@ -601,29 +601,59 @@ extension ProcessScanner {
         return (r.native5h, r.nativeW, r.tp5h, r.tpW)
     }
 
-    /// 合并单会话状态栏额度（agy-quota.json / agy-hud）与 Orca 多账号额度；无 Orca 时无缝回退单会话文件。
-    func readAntigravityQuotaWithAccounts() -> (native5h: QuotaWindow?, nativeW: QuotaWindow?, tp5h: QuotaWindow?, tpW: QuotaWindow?, accounts: [AccountQuota], activeLabel: String) {
-        let files = ["\(home)/.config/vibegauge/agy-quota.json", "\(home)/.cache/agy-hud/quota_cache.json"].compactMap { readJSON($0) }
-        func win(_ poolName: String, _ key: String) -> QuotaWindow? {
-            files.compactMap { json -> QuotaWindow? in
-                guard let pools = json["pools"] as? [String: Any], let p = pools[poolName] as? [String: Any],
-                      let w = p[key] as? [String: Any], let rf = (w["remaining_fraction"] as? NSNumber)?.doubleValue,
-                      let pct = Fmt.pct((1.0 - rf) * 100.0) else { return nil }
-                return QuotaWindow(
-                    usedPct: pct,
-                    resetsAt: (w["reset_at"] as? NSNumber)?.doubleValue,
-                    capturedAt: (w["recorded_at"] as? NSNumber)?.doubleValue ?? (json["updated_at"] as? NSNumber)?.doubleValue,
-                    windowSeconds: key == "5h" ? 5 * 3600 : 7 * 86400
-                )
-            }.max { ($0.capturedAt ?? 0) < ($1.capturedAt ?? 0) }
+    /// 选择 Antigravity 主来源（agy-quota.json）与兜底来源（agy-hud quota_cache.json）：
+    /// 仅当主源缺失、主源已过期而兜底未过期、或兜底未过期且明显更新（>10s）时才采用兜底。
+    static func pickAntigravityWindow(primary: QuotaWindow?, fallback: QuotaWindow?, now: TimeInterval) -> QuotaWindow? {
+        guard let p = primary else { return fallback }
+        guard let f = fallback else { return p }
+        let primaryExpired = p.resetsAt.map { $0 <= now } ?? false
+        let fallbackExpired = f.resetsAt.map { $0 <= now } ?? false
+        if !fallbackExpired && (primaryExpired || (f.capturedAt ?? 0) > (p.capturedAt ?? 0) + 10.0) {
+            return f
         }
-        func newer(_ a: QuotaWindow?, _ b: QuotaWindow?) -> QuotaWindow? {
-            switch (a, b) {
-            case (nil, nil): return nil
-            case (let x?, nil): return x
-            case (nil, let y?): return y
-            case (let x?, let y?): return (y.capturedAt ?? 0) > (x.capturedAt ?? 0) ? y : x
-            }
+        return p
+    }
+
+    /// 合并本地桥接窗口与 Orca 活跃账号窗口：已过期窗口即便 capturedAt 更新也不覆盖未过期的活跃窗口。
+    static func mergeAntigravityWindow(_ a: QuotaWindow?, _ b: QuotaWindow?, now: TimeInterval) -> QuotaWindow? {
+        switch (a, b) {
+        case (nil, nil): return nil
+        case (let x?, nil): return x
+        case (nil, let y?): return y
+        case (let x?, let y?):
+            let xExpired = x.resetsAt.map { $0 <= now } ?? false
+            let yExpired = y.resetsAt.map { $0 <= now } ?? false
+            let xHasFuture = x.resetsAt.map { $0 > now } ?? false
+            let yHasFuture = y.resetsAt.map { $0 > now } ?? false
+            if xExpired && !yExpired && yHasFuture { return y }
+            if yExpired && !xExpired && xHasFuture { return x }
+            return (y.capturedAt ?? 0) > (x.capturedAt ?? 0) ? y : x
+        }
+    }
+
+    /// 合并单会话状态栏额度（主源 agy-quota.json，兜底 agy-hud）与 Orca 多账号额度；无 Orca 时无缝回退单会话文件。
+    func readAntigravityQuotaWithAccounts() -> (native5h: QuotaWindow?, nativeW: QuotaWindow?, tp5h: QuotaWindow?, tpW: QuotaWindow?, accounts: [AccountQuota], activeLabel: String) {
+        let now = Date().timeIntervalSince1970
+        let primaryJSON = readJSON("\(home)/.config/vibegauge/agy-quota.json")
+        let fallbackJSON = readJSON("\(home)/.cache/agy-hud/quota_cache.json")
+        func parseWin(_ json: [String: Any]?, _ poolName: String, _ key: String) -> QuotaWindow? {
+            guard let json,
+                  let pools = json["pools"] as? [String: Any], let p = pools[poolName] as? [String: Any],
+                  let w = p[key] as? [String: Any], let rf = (w["remaining_fraction"] as? NSNumber)?.doubleValue,
+                  let pct = Fmt.pct((1.0 - rf) * 100.0) else { return nil }
+            return QuotaWindow(
+                usedPct: pct,
+                resetsAt: (w["reset_at"] as? NSNumber)?.doubleValue,
+                capturedAt: (w["recorded_at"] as? NSNumber)?.doubleValue ?? (json["updated_at"] as? NSNumber)?.doubleValue,
+                windowSeconds: key == "5h" ? 5 * 3600 : 7 * 86400
+            )
+        }
+        func win(_ poolName: String, _ key: String) -> QuotaWindow? {
+            Self.pickAntigravityWindow(
+                primary: parseWin(primaryJSON, poolName, key),
+                fallback: parseWin(fallbackJSON, poolName, key),
+                now: now
+            )
         }
 
         var n5 = win("gemini", "5h")
@@ -649,10 +679,10 @@ extension ProcessScanner {
         var activeLabel = ""
         if let idx = accounts.firstIndex(where: \.isActive) {
             activeLabel = accounts[idx].label
-            n5 = newer(n5, accounts[idx].fiveHour)
-            nw = newer(nw, accounts[idx].sevenDay)
-            t5 = newer(t5, accounts[idx].secondaryFiveHour)
-            tw = newer(tw, accounts[idx].secondarySevenDay)
+            n5 = Self.mergeAntigravityWindow(n5, accounts[idx].fiveHour, now: now)
+            nw = Self.mergeAntigravityWindow(nw, accounts[idx].sevenDay, now: now)
+            t5 = Self.mergeAntigravityWindow(t5, accounts[idx].secondaryFiveHour, now: now)
+            tw = Self.mergeAntigravityWindow(tw, accounts[idx].secondarySevenDay, now: now)
             accounts[idx].fiveHour = n5
             accounts[idx].sevenDay = nw
             accounts[idx].secondaryFiveHour = t5

@@ -1370,6 +1370,24 @@ enum SelfTest {
                 let fallbackSnap = OrcaReader.parseAccountListJSON(nil, readings: parsedReadings, fetchedAt: baseNow)
                 precondition(fallbackSnap.antigravityAccounts.count == 4, "仅 readings 回退不应产生重复账号: \(fallbackSnap.antigravityAccounts.count)")
 
+                // Antigravity 主源（agy-quota.json）与兜底（agy-hud）隔离及过期保护
+                let agPrimary = QuotaWindow(usedPct: 25, resetsAt: baseNow + 400000, capturedAt: baseNow, windowSeconds: 7 * 86400)
+                let agFallbackRace = QuotaWindow(usedPct: 61, resetsAt: baseNow + 400000, capturedAt: baseNow + 0.044, windowSeconds: 7 * 86400)
+                precondition(ProcessScanner.pickAntigravityWindow(primary: agPrimary, fallback: agFallbackRace, now: baseNow)?.usedPct == 25,
+                             "44ms 同次写入竞态中 agy-hud 不应覆盖主源 agy-quota.json")
+                let agPrimaryOld = QuotaWindow(usedPct: 25, resetsAt: baseNow + 400000, capturedAt: baseNow - 600, windowSeconds: 7 * 86400)
+                let agFallbackFresh = QuotaWindow(usedPct: 18, resetsAt: baseNow + 400000, capturedAt: baseNow, windowSeconds: 7 * 86400)
+                precondition(ProcessScanner.pickAntigravityWindow(primary: agPrimaryOld, fallback: agFallbackFresh, now: baseNow)?.usedPct == 18,
+                             "主源明显陈旧（>10s）且兜底未过期时应采用兜底")
+                precondition(ProcessScanner.pickAntigravityWindow(primary: nil, fallback: agFallbackFresh, now: baseNow)?.usedPct == 18,
+                             "主源缺失时应回退到兜底")
+                let agExpiredNew = QuotaWindow(usedPct: 88, resetsAt: baseNow - 60, capturedAt: baseNow, windowSeconds: 5 * 3600)
+                let agActiveOld = QuotaWindow(usedPct: 6, resetsAt: baseNow + 14400, capturedAt: baseNow - 30, windowSeconds: 5 * 3600)
+                precondition(ProcessScanner.mergeAntigravityWindow(agExpiredNew, agActiveOld, now: baseNow)?.usedPct == 6,
+                             "已过期窗口即便 capturedAt 更新也不得覆盖未来活跃窗口")
+                precondition(ProcessScanner.mergeAntigravityWindow(agActiveOld, agExpiredNew, now: baseNow)?.usedPct == 6,
+                             "已过期 Orca 窗口不得覆盖未来活跃本地窗口")
+
                 // Codex 跨套餐隔离：本机 prolite vs 远程 team（即使远程时间戳更新）
                 var localCodex = ProcessScanner.CodexParse()
                 localCodex.buckets["codex"] = ProcessScanner.CodexBucket(
