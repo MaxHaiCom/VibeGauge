@@ -29,27 +29,32 @@ final class UpdateChecker {
         return false
     }
 
-    /// 距上次检查不足 24 小时就跳过（调用方可以每轮扫描都调）。发现没通知过的新版本 → onNew
+    /// 距上次成功检查不足 24 小时（失败则 1 小时退避）就跳过。发现没通知过的新版本 → onNew
     func checkIfDue(onNew: @escaping (String) -> Void) {
         guard enabled else { return }
         let now = Date().timeIntervalSince1970
-        guard now - defaults.double(forKey: "lastUpdateCheck") >= 86400 else { return }
-        defaults.set(now, forKey: "lastUpdateCheck")
+        let lastOK = defaults.double(forKey: "lastUpdateCheck")
+        let lastAttempt = defaults.double(forKey: "lastUpdateAttempt")
+        guard now - lastOK >= 86400, now - lastAttempt >= 3600 else { return }
+        defaults.set(now, forKey: "lastUpdateAttempt")
         guard let url = URL(string: "https://api.github.com/repos/\(Self.repo)/releases/latest") else { return }
         var req = URLRequest(url: url)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("VibeGauge/\(current)", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 15
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, error in
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
             guard let self else { return }
-            // 只取版本号，且必须是纯数字点分（1.2.0）：接口返回的其他内容一概不用
-            guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            // 仅在 HTTP 2xx 且版本格式合法后更新成功时间戳，瞬态失败 1h 后重试
+            guard (200..<300).contains(code),
+                  let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let tag = json["tag_name"] as? String else {
-                self.log.notice("检查更新失败 \(error?.localizedDescription ?? "响应不符合预期", privacy: .public)")
+                self.log.notice("检查更新失败 status=\(code) \(error?.localizedDescription ?? "响应不符合预期", privacy: .public)")
                 return
             }
             let v = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
             guard v.range(of: #"^\d{1,4}(\.\d{1,4}){0,3}$"#, options: .regularExpression) != nil else { return }
+            self.defaults.set(Date().timeIntervalSince1970, forKey: "lastUpdateCheck")
             self.defaults.set(v, forKey: "latestVersion")
             guard Self.isNewer(v, than: self.current), self.defaults.string(forKey: "notifiedVersion") != v else { return }
             self.defaults.set(v, forKey: "notifiedVersion")

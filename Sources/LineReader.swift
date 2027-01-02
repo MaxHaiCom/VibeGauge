@@ -35,7 +35,9 @@ enum LineReader {
                 }
                 pending.append(head)
                 for line in pending.split(separator: 0x0A, omittingEmptySubsequences: false).dropLast() {
-                    body(Data(line), cursor)
+                    if line.count <= maxLine {
+                        body(Data(line), cursor)
+                    }
                     cursor += UInt64(line.count + 1)
                 }
                 pending = Data(chunk[chunk.index(after: lastNL)...])

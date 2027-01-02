@@ -21,12 +21,13 @@ CI runs the same checks on every push and PR.
 |---|---|
 | Scan loop and caches | `ProcessScanner.swift` (the class and all its stored state), `Platforms.swift` (one card per AI tool) |
 | Processes | `ProcessTable.swift` (read-only: sessions, services, redaction) · `Reaper.swift` (**destructive**: kill orphans, clear npx cache) |
-| Data sources | `QuotaSources.swift` (Claude / Codex / Grok / Gemini quotas and tiers) · `TokenUsage.swift` (session logs, today's usage) · `APIUsage.swift` (accounting proxy files, prices, rate-limit headers) · `UsageHistory.swift` (daily history cache) · `DiskInventory.swift` · `SessionMonitor.swift` (context levels, pending sessions) · `OfficialQuota.swift` (Keychain-registered keys, Volcengine / Alibaba official CLIs) |
-| Forecast | `QuotaForecast.swift` (`QuotaWindow`, `Burn`, `ActivityProfile`, quota sampling) · `Pressure.swift` (menu-bar icon signal) |
-| Shared | `Models.swift`, `Formatting.swift` (`Fmt`), `Localization.swift` (`L()`) |
+| Data sources | `QuotaSources.swift` (Claude / Codex / Grok / Gemini quotas and tiers) · `OrcaReader.swift` (read-only Orca multi-account & usage reader) · `TokenUsage.swift` (session logs, today's usage) · `APIUsage.swift` (accounting proxy files, prices, rate-limit headers) · `UsageHistory.swift` (daily history cache) · `DiskInventory.swift` · `SessionMonitor.swift` (context levels, pending sessions) · `OfficialQuota.swift` (Keychain-registered keys, Volcengine / Alibaba official CLIs) |
+| Forecast | `QuotaForecast.swift` (`QuotaWindow`, `Burn`, `ActivityProfile`, quota sampling) · `QuotaAdvisor.swift` (headroom & reset recommendation) · `Pressure.swift` (menu-bar icon signal) |
+| Memory monitor | `AIMemory.swift` (read-only AI process tree RSS/footprint & swap trend) · `AIMemoryView.swift` |
+| Shared | `Models.swift`, `Formatting.swift` (`Fmt`), `Localization.swift` (`L()`), `LineReader.swift` |
 | Network | `NetworkScanner.swift`, `NetworkTabView.swift` |
-| UI and app | `DashboardView.swift`, `StatsTabView.swift`, `AppDelegate.swift`, `ProxyManager.swift`, `UpdateChecker.swift`, `main.swift` |
-| Tests | `SelfTest.swift` (`--selftest`), `SelfTestFixtures.swift`, `Diagnostics.swift` (`--diagnose`) |
+| UI and app | `DashboardView.swift` (shell), `DashboardComponents.swift` (tokens, cards, store, actions), `BrandIcons.swift` (built-in SVG brand marks & palettes), `SwipeScrollContainer.swift`, `PlansTabView.swift`, `PlatformCardViews.swift`, `PlatformDetailView.swift`, `APITabView.swift`, `StatsTabView.swift`, `SystemTabView.swift`, `AppDelegate.swift`, `ProxyManager.swift`, `UpdateChecker.swift`, `main.swift` |
+| Tests | `SelfTest.swift` (`--selftest`), `SelfTestFixtures.swift`, `Diagnostics.swift` (`--diagnose`, `--json`) |
 | Data formats | `docs/PROTOCOL.md`: every file, field, setting, and flag. Update it when you add or change one |
 | Python helpers | `Resources/vibegauge-proxy.py` (accounting proxy), `Resources/vibegauge-statusline.py` (statusline bridge) |
 

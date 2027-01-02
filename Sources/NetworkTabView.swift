@@ -1,138 +1,365 @@
-import SwiftUI
 import Foundation
+import SwiftUI
 
-/// 网络页只接收缓存快照；所有采集都由 NetworkScanner 的后台队列完成，避免菜单栏主线程被命令或网络请求卡住。
+/// 网络页只接收缓存快照；所有采集都由 NetworkScanner 后台队列完成。
+/// 顶部刷新按钮统一收口到 DashboardView 顶栏，避免重复控件。
 public struct NetworkTabView: View {
     public let snapshot: NetworkSnapshot
     public let onRetest: () -> Void
-    public let width: CGFloat
+    public let width: CGFloat?
+    public let nowTS: TimeInterval
 
-    public init(snapshot: NetworkSnapshot, onRetest: @escaping () -> Void = {}, width: CGFloat = 331) {
-        self.snapshot = snapshot; self.onRetest = onRetest; self.width = width
+    @State private var copied = false
+    @State private var copyHovered = false
+    @State private var copyTask: Task<Void, Never>? = nil
+
+    public init(snapshot: NetworkSnapshot, onRetest: @escaping () -> Void = {}, width: CGFloat? = nil,
+                nowTS: TimeInterval = Date().timeIntervalSince1970) {
+        self.snapshot = snapshot
+        self.onRetest = onRetest
+        self.width = width
+        self.nowTS = nowTS
+    }
+
+    /// 脱敏网络快照文本（所有 IPv4/IPv6 均经 `Diagnostics.maskedIP` 掩码，可安全贴进 Issue）
+    public static func sanitizedSummary(snapshot: NetworkSnapshot, nowTS: TimeInterval = Date().timeIntervalSince1970) -> String {
+        var lines: [String] = []
+        let good = snapshot.aiExits.filter { !$0.isGemini && !$0.ip.isEmpty && $0.error.isEmpty }
+        lines.append("VibeGauge Network Snapshot")
+        for item in snapshot.aiExits {
+            if item.isGemini {
+                lines.append("- \(item.name): \(item.detailText.isEmpty ? "pending" : Diagnostics.maskedHost(item.detailText))")
+            } else if !item.error.isEmpty {
+                lines.append("- \(item.name): error (\(Diagnostics.maskedHost(item.error)))")
+            } else if !item.ip.isEmpty {
+                let age = item.capturedAt > 0 ? ", \(max(0, Int(nowTS - item.capturedAt)))s ago" : ""
+                lines.append("- \(item.name): \(Diagnostics.maskedIP(item.ip)) · \(item.loc.isEmpty ? "?" : item.loc) · \(item.colo.isEmpty ? "?" : item.colo) · \(item.latencyMS)ms\(age)")
+            } else {
+                lines.append("- \(item.name): unavailable")
+            }
+        }
+        if !snapshot.proxy.error.isEmpty {
+            lines.append("Proxy: \(Diagnostics.maskedHost(snapshot.proxy.error))")
+        } else {
+            lines.append("Proxy: \(snapshot.proxy.running ? "running" : "stopped") \(snapshot.proxy.version) (\(snapshot.proxy.groups.count) groups)")
+        }
+        let gw = snapshot.local.gateway.isEmpty ? "unavailable" : Diagnostics.maskedIP(snapshot.local.gateway)
+        let ip4 = snapshot.local.ipv4.isEmpty ? "unavailable" : Diagnostics.maskedIP(snapshot.local.ipv4)
+        let dns = snapshot.local.dnsServers.isEmpty ? "unavailable" : snapshot.local.dnsServers.map(Diagnostics.maskedIP).joined(separator: ", ")
+        lines.append("Local: \(snapshot.local.interfaceName.isEmpty ? "?" : snapshot.local.interfaceName) · gw \(gw) · ipv4 \(ip4) · dns \(dns)")
+        lines.append("Leaks: IPv6=\(snapshot.leak.ipv6Message) | DNS=\(snapshot.leak.dnsVerdict.localizedDescription) | ok_exits=\(good.count)")
+        return lines.joined(separator: "\n")
     }
 
     private var traceExits: [AIExitStatus] { snapshot.aiExits.filter { !$0.isGemini } }
+
+    private var isMismatched: Bool {
+        let good = traceExits.filter { !$0.ip.isEmpty && $0.error.isEmpty }
+        return Dictionary(grouping: good, by: { "\($0.ip)|\($0.loc)" }).count > 1
+    }
+
+    private var hasValidExit: Bool {
+        traceExits.contains { !$0.ip.isEmpty && $0.error.isEmpty }
+    }
 
     private var exitSummary: String {
         let good = traceExits.filter { !$0.ip.isEmpty && $0.error.isEmpty }
         guard !good.isEmpty else { return L("出口暂不可用：查不到 AI trace", "Egress unavailable: no AI trace") }
         let groups = Dictionary(grouping: good, by: { "\($0.ip)|\($0.loc)" })
-        if groups.count == 1 { return L("本 App 探测：\(good.count) 家 AI 同一出口 · \(good[0].loc.isEmpty ? "国家未知" : good[0].loc)", "As probed by this app: \(good.count) AI tools share one egress · \(good[0].loc.isEmpty ? "country unknown" : good[0].loc)") }
-        let places = good.map { "\($0.name.replacingOccurrences(of: "/Codex", with: "")) \($0.loc.isEmpty ? L("未知", "unknown") : $0.loc)" }.joined(separator: " / ")
-        return L("出口不一致：\(places) ⚠️", "Mismatched egress: \(places) ⚠️")
+        if groups.count == 1 {
+            let loc = good[0].loc.isEmpty ? L("国家未知", "country unknown") : good[0].loc
+            return L("\(good.count) 家 AI 同一出口 · \(loc)",
+                     "\(good.count) AI tools share one egress · \(loc)")
+        }
+        let places = good.map {
+            "\($0.name.replacingOccurrences(of: "/Codex", with: "")) \($0.loc.isEmpty ? L("未知", "unknown") : $0.loc)"
+        }.joined(separator: " / ")
+        return L("出口不一致：\(places)", "Mismatched egress: \(places)")
+    }
+
+    private var sharedExitInfo: (ip: String, detail: String)? {
+        guard !isMismatched, hasValidExit else { return nil }
+        let good = traceExits.filter { !$0.ip.isEmpty && $0.error.isEmpty }
+        guard good.count == traceExits.count,
+              good.allSatisfy({ !$0.changed && $0.error.isEmpty }),
+              let first = good.first else { return nil }
+        let locColo = [first.loc, first.colo].filter { !$0.isEmpty }.joined(separator: " ")
+        return (first.ip, locColo)
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text(L("网络", "Network"))
-                    .font(.system(size: 12, weight: .bold))
-                Spacer()
-                if snapshot.isRefreshing { ProgressView().controlSize(.mini) }
-                Button(action: onRetest) {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 9, weight: .semibold))
+        VStack(alignment: .leading, spacing: VGSpacing.sectionGap) {
+            PanelCard(padding: 9, spacing: 0, tint: !hasValidExit ? nil : (isMismatched ? .orange : .green)) {
+                HStack(alignment: .center, spacing: 8) {
+                    Image(systemName: !hasValidExit ? "questionmark.circle.fill" : (isMismatched ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(!hasValidExit ? .secondary : (isMismatched ? .orange : .green))
+                    Text(exitSummary)
+                        .font(VGTypography.captionSemibold)
+                        .foregroundColor(isMismatched ? .orange : .primary)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        let text = Self.sanitizedSummary(snapshot: snapshot, nowTS: nowTS)
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                        copyTask?.cancel()
+                        withAnimation(VGMotion.press) { copied = true }
+                        copyTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            guard !Task.isCancelled else { return }
+                            withAnimation(VGMotion.press) { copied = false }
+                        }
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(copied ? .green : (copyHovered ? .primary : .secondary))
+                            .frame(width: 20, height: 20)
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.primary.opacity(copyHovered ? 0.09 : 0)))
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .buttonStyle(VGPressButtonStyle(scale: 0.9))
+                    .onHover { copyHovered = $0 }
+                    .help(L("复制脱敏网络快照（IP 已打码）", "Copy redacted network snapshot (IPs masked)"))
+                    .accessibilityLabel(L("复制脱敏网络快照", "Copy redacted network snapshot"))
                 }
-                .buttonStyle(.plain)
-                .help(L("立即重测（10 秒内最多一次）", "Retest now (at most once every 10s)"))
+                .padding(.horizontal, 2)
             }
-            .padding(.horizontal, 10)
-            Text(exitSummary)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(exitSummary.contains(L("不一致", "Mismatched")) ? .orange : .secondary)
-                .lineLimit(2)
-                .padding(.horizontal, 10)
 
-            section(L("AI 出口", "AI egress")) { aiExitSection }
-            section(L("代理内核", "Proxy core")) { proxySection }
-            section(L("本机", "Local network")) { localSection }
-            section(L("泄漏体检", "Leak checks")) { leakSection }
+            leakStatusTiles
+
+            VGGroupSection(L("AI 出口", "AI egress"), trailing: {
+                HStack(spacing: 5) {
+                    if let shared = sharedExitInfo {
+                        Text(shared.detail.isEmpty ? shared.ip : "\(shared.ip) · \(shared.detail)")
+                            .font(VGTypography.microMono)
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.primary.opacity(0.06)))
+                    }
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.secondary.opacity(0.7))
+                        .help(L("以上是本 App 访问这些域名时的出口；终端里的 CLI 若另设代理或按进程分流，实际出口可能不同。",
+                                "Egress as seen by this app; CLIs with their own proxy settings or per-app routing may exit elsewhere."))
+                }
+            }) {
+                PanelCard(spacing: 7) { aiExitSection }
+            }
+
+            VGGroupSection(L("代理内核", "Proxy core")) {
+                PanelCard(spacing: 7) { proxySection }
+            }
+
+            VGGroupSection(L("本机网络", "Local network")) {
+                PanelCard(spacing: 6) { localSection }
+            }
         }
-        .frame(width: width, alignment: .leading)
+        .frame(maxWidth: width ?? .infinity, alignment: .leading)
     }
 
-    private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 11, weight: .bold))
-                .foregroundColor(.secondary)
-            content()
+    private var leakStatusTiles: some View {
+        let ipv6Clean = stripTrailingGlyphs(snapshot.leak.ipv6Message)
+        let ipv6Short = compactLeakLabel(ipv6Clean)
+        let ipv6Full = ipv6Clean + (snapshot.leak.ipv6Country.isEmpty ? "" : " · \(snapshot.leak.ipv6Country)")
+        let dnsOK: Bool? = snapshot.leak.dnsVerdict == .proxyOK ? true : (snapshot.leak.dnsVerdict == .domesticWarning ? false : nil)
+        let dnsClean = stripTrailingGlyphs(snapshot.leak.dnsVerdict.localizedDescription)
+        let dnsShort = compactLeakLabel(dnsClean)
+        let cols = [GridItem(.flexible(), spacing: VGSpacing.gridGap), GridItem(.flexible(), spacing: VGSpacing.gridGap)]
+
+        return LazyVGrid(columns: cols, spacing: VGSpacing.gridGap) {
+            PanelCard(padding: 9, spacing: 3, tint: snapshot.leak.ipv6Blocked == false ? .orange : nil) {
+                Text("IPv6")
+                    .font(VGTypography.tiny.weight(.semibold))
+                    .foregroundColor(.secondary)
+                HStack(alignment: .center, spacing: 5) {
+                    leakIcon(ok: snapshot.leak.ipv6Blocked)
+                    Text(ipv6Short)
+                        .font(VGTypography.captionMedium)
+                        .foregroundColor(snapshot.leak.ipv6Blocked == false ? .orange : .primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+                .frame(height: 15, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .help(ipv6Full)
+            .accessibilityElement(children: .combine)
+
+            PanelCard(padding: 9, spacing: 3, tint: dnsOK == false ? .orange : nil) {
+                Text("DNS")
+                    .font(VGTypography.tiny.weight(.semibold))
+                    .foregroundColor(.secondary)
+                HStack(alignment: .center, spacing: 5) {
+                    leakIcon(ok: dnsOK)
+                    Text(dnsShort)
+                        .font(VGTypography.captionMedium)
+                        .foregroundColor(dnsOK == false ? .orange : .primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.82)
+                }
+                .frame(height: 15, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .help(dnsClean)
+            .accessibilityElement(children: .combine)
         }
-        .padding(10)
-        .frame(width: width, alignment: .leading)
-        .background(Color.secondary.opacity(0.06))
-        .cornerRadius(8)
     }
 
     private var aiExitSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(snapshot.aiExits) { item in
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Text(item.name).font(.system(size: 10.5, weight: .medium)).lineLimit(1).frame(width: 92, alignment: .leading)
-                        if item.isGemini {
-                            Text(L("由活动连接判断", "Based on active connections"))
-                                .font(.system(size: 9.5, design: .monospaced)).foregroundColor(.secondary)
-                        } else if !item.error.isEmpty {
-                            Text(L("查不到", "Unavailable")).font(.system(size: 9.5)).foregroundColor(.orange)
-                                .help(item.error)
-                        } else {
-                            Text(item.ip.isEmpty ? L("查不到", "Unavailable") : item.ip)
-                                .font(.system(size: 9.5, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                                .help(item.ip.isEmpty ? L("未检测到出口 IP", "No egress IP detected") : item.ip)
+        let compactShared = sharedExitInfo != nil
+        return VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(snapshot.aiExits.enumerated()), id: \.element.id) { idx, item in
+                if idx > 0 { VGHairline() }
+                if compactShared && !item.isGemini {
+                    let timing = [
+                        item.latencyMS > 0 ? "\(item.latencyMS)ms" : "—",
+                        item.capturedAt > 0 ? Fmt.agoShort(max(0, Int(nowTS - item.capturedAt))) : ""
+                    ].filter { !$0.isEmpty }.joined(separator: " · ")
+                    HStack(spacing: 7) {
+                        VGBrandBadge(name: item.name, size: 16)
+                        Text(item.name)
+                            .font(VGTypography.captionSemibold)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(timing)
+                            .font(VGTypography.micro)
+                            .monospacedDigit()
+                            .foregroundColor(.secondary)
+                    }
+                    .help("\(item.ip) · \(exitDetailLine(item))")
+                    .accessibilityElement(children: .combine)
+                } else {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        HStack(alignment: .center, spacing: 6) {
+                            VGBrandBadge(name: item.name, size: 16)
+                            Text(item.name)
+                                .font(VGTypography.captionSemibold)
+                                .lineLimit(1)
+
+                            Spacer(minLength: 4)
+
+                            if item.changed {
+                                StatusBadge(text: L("变过", "Changed"), color: .orange)
+                                    .help(L("旧 IP：\(item.previousIP) → 新 IP：\(item.changedNewIP.isEmpty ? item.ip : item.changedNewIP) · \(item.previousAt > 0 ? Fmt.dateText(item.previousAt) : "时间未知")",
+                                            "Old IP: \(item.previousIP) → new IP: \(item.changedNewIP.isEmpty ? item.ip : item.changedNewIP) · \(item.previousAt > 0 ? Fmt.dateText(item.previousAt) : "time unknown")"))
+                            }
+
+                            if item.isGemini {
+                                Text(L("按活动连接", "Active connections"))
+                                    .font(VGTypography.micro)
+                                    .foregroundColor(.secondary)
+                            } else if !item.error.isEmpty {
+                                Text(L("查不到", "Unavailable"))
+                                    .font(VGTypography.micro)
+                                    .foregroundColor(.orange)
+                                    .help(item.error)
+                            } else {
+                                Text(item.ip.isEmpty ? L("查不到", "Unavailable") : item.ip)
+                                    .font(VGTypography.microMono)
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .help(item.ip.isEmpty ? L("未检测到出口 IP", "No egress IP detected") : item.ip)
+                            }
                         }
-                        Spacer(minLength: 0)
-                        if item.changed {
-                            Text(L("变过", "Changed")).font(.system(size: 8, weight: .bold)).padding(.horizontal, 3).padding(.vertical, 1)
-                                .background(Color.orange.opacity(0.18)).foregroundColor(.orange).cornerRadius(3)
-                                .help(L("旧 IP：\(item.previousIP) → 新 IP：\(item.changedNewIP.isEmpty ? item.ip : item.changedNewIP) · \(item.previousAt > 0 ? Fmt.dateText(item.previousAt) : "时间未知")", "Old IP: \(item.previousIP) → new IP: \(item.changedNewIP.isEmpty ? item.ip : item.changedNewIP) · \(item.previousAt > 0 ? Fmt.dateText(item.previousAt) : "time unknown")"))
+
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(exitDetailLine(item))
+                                .font(VGTypography.micro)
+                                .foregroundColor(!item.error.isEmpty ? .orange : .secondary)
+                                .lineLimit(1)
+                                .help(!item.error.isEmpty ? item.error : item.detailText)
+
+                            Spacer(minLength: 4)
+
+                            if !item.isGemini {
+                                let timing = [
+                                    item.latencyMS > 0 ? "\(item.latencyMS)ms" : "—",
+                                    item.capturedAt > 0 ? Fmt.agoShort(max(0, Int(nowTS - item.capturedAt))) : ""
+                                ].filter { !$0.isEmpty }.joined(separator: " · ")
+                                Text(timing)
+                                    .font(VGTypography.micro)
+                                    .monospacedDigit()
+                                    .foregroundColor(.secondary)
+                            }
                         }
                     }
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text(!item.error.isEmpty ? item.error : item.isGemini ? L("等待连接表采集", "Waiting for connection table") : L("国家 \(item.loc.isEmpty ? "—" : item.loc) · 机房 \(item.colo.isEmpty ? "—" : item.colo)", "country \(item.loc.isEmpty ? "—" : item.loc) · colo \(item.colo.isEmpty ? "—" : item.colo)"))
-                            .font(.system(size: 8.8)).foregroundColor(item.error.isEmpty || item.isGemini ? .secondary : .orange).lineLimit(2)
-                            .help(item.error)
-                        Spacer(minLength: 0)
-                        if !item.isGemini {
-                            Text(item.latencyMS > 0 ? "\(item.latencyMS)ms" : "—").font(.system(size: 8.5)).foregroundColor(.secondary)
-                            if item.capturedAt > 0 { Text(Fmt.ago(max(0, Int(Date().timeIntervalSince1970 - item.capturedAt)))).font(.system(size: 8.5)).foregroundColor(.secondary) }
-                        }
-                    }
+                    .accessibilityElement(children: .combine)
                 }
             }
-            if traceExits.allSatisfy({ $0.capturedAt == 0 }) { Text(L("等待后台采集…", "Waiting for background collection …")).font(.system(size: 9)).foregroundColor(.secondary) }
-            // 探测是 VibeGauge 自己发的：终端里的 CLI 另配了 HTTPS_PROXY 或被代理软件按进程分流时，实际出口可能不同
-            Text(L("以上是本 App 访问这些域名时的出口；终端里的 CLI 若另设代理或被按进程分流，实际出口可能不同",
-                   "Egress as seen by this app; CLIs with their own proxy settings or per-app routing may exit elsewhere"))
-                .font(.system(size: 8)).foregroundColor(.secondary.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
+
+            if traceExits.allSatisfy({ $0.capturedAt == 0 }) {
+                Text(L("等待后台采集…", "Waiting for background collection…"))
+                    .font(VGTypography.micro)
+                    .foregroundColor(.secondary)
+            }
         }
     }
 
+    private func exitDetailLine(_ item: AIExitStatus) -> String {
+        if !item.error.isEmpty { return item.error }
+        if item.isGemini {
+            return item.detailText.isEmpty ? L("等待连接表采集", "Waiting for connection table") : item.detailText
+        }
+        return "\(item.loc.isEmpty ? "—" : item.loc) · \(item.colo.isEmpty ? "—" : item.colo)"
+    }
+
     private var proxySection: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 6) {
             if !snapshot.proxy.error.isEmpty {
-                Text(snapshot.proxy.error).font(.system(size: 9.5)).foregroundColor(.secondary)
+                Text(snapshot.proxy.error).font(VGTypography.caption).foregroundColor(.secondary)
             } else {
-                HStack {
+                HStack(spacing: 5) {
+                    StatusDot(color: snapshot.proxy.running ? .green : .secondary.opacity(0.4), size: 5.5)
                     Text(snapshot.proxy.running ? L("运行中", "Running") : L("未检测到", "Unavailable"))
-                        .font(.system(size: 10, weight: .medium))
+                        .font(VGTypography.captionSemibold)
                         .foregroundColor(snapshot.proxy.running ? .green : .secondary)
-                    if !snapshot.proxy.version.isEmpty { Text("· \(snapshot.proxy.version)").font(.system(size: 9)).foregroundColor(.secondary) }
+                    if !snapshot.proxy.version.isEmpty {
+                        Text("· \(snapshot.proxy.version)")
+                            .font(VGTypography.micro)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
                 }
-                ForEach(snapshot.proxy.groups) { group in
-                    HStack(spacing: 5) {
-                        Text(group.name).font(.system(size: 9.5)).lineLimit(1)
-                        Text(group.type).font(.system(size: 8)).foregroundColor(.secondary)
-                        Spacer(); Text(group.now.isEmpty ? L("未选择", "Not selected") : group.now).font(.system(size: 9, design: .monospaced)).lineLimit(1)
+                if !snapshot.proxy.groups.isEmpty {
+                    VGHairline()
+                    ForEach(Array(snapshot.proxy.groups.enumerated()), id: \.element.id) { idx, group in
+                        if idx > 0 { VGHairline() }
+                        VGKeyValueRow(
+                            label: "\(group.name) · \(group.type)",
+                            value: group.now.isEmpty ? L("未选择", "Not selected") : group.now,
+                            mono: true
+                        )
                     }
                 }
-                ForEach(snapshot.proxy.connections) { c in
-                    if c.count > 0 {
-                        HStack(spacing: 5) {
-                            Text(c.name).font(.system(size: 9.5)); Text(L("\(c.count) 连接", "\(c.count) connections")).font(.system(size: 9)).foregroundColor(.secondary)
-                            if !c.chains.isEmpty { Text(c.chains.joined(separator: L("、", ", "))).font(.system(size: 8.5)).foregroundColor(.secondary).lineLimit(1) }
-                        }
-                        if !c.rules.isEmpty {
-                            Text(L("规则：", "Rules: ") + c.rules.joined(separator: " / ")).font(.system(size: 8)).foregroundColor(.secondary).lineLimit(1)
+                let activeConns = snapshot.proxy.connections.filter { $0.count > 0 }
+                if !activeConns.isEmpty {
+                    VGHairline()
+                    ForEach(activeConns) { c in
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            HStack(spacing: 5) {
+                                Text(c.name).font(VGTypography.captionMedium)
+                                Text(L("\(c.count) 连接", "\(c.count) conns"))
+                                    .font(VGTypography.micro)
+                                    .monospacedDigit()
+                                    .foregroundColor(.secondary)
+                                Spacer()
+                                if !c.chains.isEmpty {
+                                    Text(c.chains.joined(separator: L("、", ", ")))
+                                        .font(VGTypography.micro)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            if !c.rules.isEmpty {
+                                Text(c.rules.joined(separator: " / "))
+                                    .font(VGTypography.microMono)
+                                    .foregroundColor(.secondary.opacity(0.8))
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
@@ -141,38 +368,85 @@ public struct NetworkTabView: View {
     }
 
     private var localSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            localRow(L("默认路由", "Gateway"), value: snapshot.local.gateway.isEmpty ? L("查不到（系统未提供默认路由）", "Unavailable (system provided no default route)") : "\(snapshot.local.gateway) · \(snapshot.local.interfaceName)")
-            localRow("IPv4", value: snapshot.local.ipv4.isEmpty ? L("未检测到接口 IPv4", "No interface IPv4 detected") : snapshot.local.ipv4)
-            localRow("IPv6", value: snapshot.local.ipv6.isEmpty ? L("未检测到 global IPv6", "No global IPv6 detected") : snapshot.local.ipv6)
-            localRow("DNS", value: snapshot.local.dnsServers.isEmpty ? L("查不到（resolver #1 未提供 nameserver）", "Unavailable (resolver #1 provided no nameserver)") : snapshot.local.dnsServers.joined(separator: ", "))
-            if !snapshot.local.wifiName.isEmpty { localRow("Wi-Fi", value: snapshot.local.wifiName) }
-            if !snapshot.local.tailscaleIP.isEmpty { localRow("Tailscale", value: snapshot.local.tailscaleIP) }
-            if let down = snapshot.local.downloadBPS, let up = snapshot.local.uploadBPS {
-                localRow(L("实时速率", "Live rate"), value: "↓ \(formatRate(down))  ↑ \(formatRate(up))")
-            } else { localRow(L("实时速率", "Live rate"), value: L("查不到（采样不足或接口计数器不可用）", "Unavailable (insufficient samples or interface counters)")) }
+        VStack(alignment: .leading, spacing: 6) {
+            VGKeyValueRow(
+                label: L("默认路由", "Gateway"),
+                value: snapshot.local.gateway.isEmpty ? L("查不到", "Unavailable") : "\(snapshot.local.gateway) · \(snapshot.local.interfaceName)",
+                mono: true
+            )
+            VGHairline()
+            VGKeyValueRow(
+                label: "IPv4",
+                value: snapshot.local.ipv4.isEmpty ? L("未检测到", "Unavailable") : snapshot.local.ipv4,
+                mono: true
+            )
+            VGHairline()
+            VGKeyValueRow(
+                label: "IPv6",
+                value: snapshot.local.ipv6.isEmpty ? L("未检测到 global IPv6", "No global IPv6") : snapshot.local.ipv6,
+                mono: !snapshot.local.ipv6.isEmpty,
+                valueColor: snapshot.local.ipv6.isEmpty ? .secondary : .primary
+            )
+            VGHairline()
+            VGKeyValueRow(
+                label: "DNS",
+                value: snapshot.local.dnsServers.isEmpty ? L("查不到", "Unavailable") : snapshot.local.dnsServers.joined(separator: ", "),
+                mono: true
+            )
+            if !snapshot.local.wifiName.isEmpty {
+                VGHairline()
+                VGKeyValueRow(label: "Wi-Fi", value: snapshot.local.wifiName)
+            }
+            if !snapshot.local.tailscaleIP.isEmpty {
+                VGHairline()
+                VGKeyValueRow(label: "Tailscale", value: snapshot.local.tailscaleIP, mono: true)
+            }
+            VGHairline()
+            VGKeyValueRow(
+                label: L("实时速率", "Live rate"),
+                value: (snapshot.local.downloadBPS != nil && snapshot.local.uploadBPS != nil)
+                    ? "↓ \(formatRate(snapshot.local.downloadBPS!))  ↑ \(formatRate(snapshot.local.uploadBPS!))"
+                    : L("采样不足", "Insufficient samples"),
+                mono: true
+            )
         }
     }
 
-    private func localRow(_ title: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(title).font(.system(size: 9.5, weight: .medium)).frame(width: 52, alignment: .leading)
-            Text(value).font(.system(size: 9)).foregroundColor(.secondary).lineLimit(2).help(value)
+    private func leakIcon(ok: Bool?) -> some View {
+        switch ok {
+        case true:
+            return Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 10.5))
+                .foregroundColor(.green)
+        case false:
+            return Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10.5))
+                .foregroundColor(.orange)
+        case nil:
+            return Image(systemName: "questionmark.circle")
+                .font(.system(size: 10.5))
+                .foregroundColor(.secondary)
         }
     }
 
-    private var leakSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 5) {
-                Text("IPv6").font(.system(size: 9.5, weight: .medium)).frame(width: 52, alignment: .leading)
-                Text(snapshot.leak.ipv6Message + (snapshot.leak.ipv6Country.isEmpty ? "" : " · \(snapshot.leak.ipv6Country)"))
-                    .font(.system(size: 9)).foregroundColor(snapshot.leak.ipv6Blocked == false ? .orange : .secondary).lineLimit(2)
-            }
-            HStack(spacing: 5) {
-                Text("DNS").font(.system(size: 9.5, weight: .medium)).frame(width: 52, alignment: .leading)
-                Text(snapshot.leak.dnsVerdict.localizedDescription).font(.system(size: 9)).foregroundColor(snapshot.leak.dnsVerdict == .domesticWarning ? .orange : .secondary)
+    private func stripTrailingGlyphs(_ text: String) -> String {
+        var out = text.trimmingCharacters(in: .whitespaces)
+        for suffix in ["✓", "⚠️", "⚠︎", "⚠"] {
+            if out.hasSuffix(suffix) {
+                out = String(out.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
             }
         }
+        return out
+    }
+
+    private func compactLeakLabel(_ text: String) -> String {
+        var out = text.trimmingCharacters(in: .whitespaces)
+        if let idx = out.firstIndex(of: "（") {
+            out = String(out[..<idx]).trimmingCharacters(in: .whitespaces)
+        } else if let idx = out.firstIndex(of: "(") {
+            out = String(out[..<idx]).trimmingCharacters(in: .whitespaces)
+        }
+        return out.isEmpty ? text : out
     }
 
     private func formatRate(_ bytes: Double) -> String {

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 // 进程表：会话判定、孤儿识别用的服务/白名单规则、命令行脱敏（只读，不杀进程；杀进程在 Reaper.swift）
 extension ProcessScanner {
@@ -29,7 +30,7 @@ extension ProcessScanner {
         return out
     }
 
-    /// 命令行脱敏后再给人看（自测输出会被贴进公开 Issue）：认证类参数的值、URL 里的账号密码、像 key 的长串一律打码
+    /// 命令行脱敏后再给人看（自测输出会被贴进公开 Issue）：认证类参数的值、URL 里的账号密码与敏感参数、像 key/JWT 的长串以及用户名路径一律打码
     static func redactCommand(_ cmd: String) -> String {
         let secretFlag = #"(?i)^--?[a-z0-9_-]*(key|token|secret|password|passwd|auth|credential)[a-z0-9_-]*$"#
         var out: [String] = []
@@ -43,7 +44,9 @@ extension ProcessScanner {
                 hideNext = ["bearer", "basic", "token"].contains(bare)
             }
             else if t.range(of: secretFlag, options: .regularExpression) != nil { hideNext = true }
-            else if bare.hasPrefix("authorization") || bare.hasPrefix("x-api-key") || bare.hasPrefix("api-key:") {
+            else if bare.hasPrefix("authorization") || bare.hasPrefix("proxy-authorization")
+                        || bare.hasPrefix("x-api-key") || bare.hasPrefix("x-goog-api-key")
+                        || bare.hasPrefix("api-key:") || bare.hasPrefix("cookie:") {
                 // -H "Authorization: Bearer xxx" / Authorization:Bearer_xxx：冒号后面的全盖，值若在下一个词也盖
                 if let colon = t.firstIndex(of: ":") {
                     let rest = t[t.index(after: colon)...]
@@ -51,11 +54,15 @@ extension ProcessScanner {
                     hideNext = rest.isEmpty || ["bearer", "basic", "token"].contains(rest.lowercased())
                 } else { hideNext = true }
             }
-            else if let eq = t.firstIndex(of: "="), String(t[..<eq]).range(of: #"(?i)(key|token|secret|password|passwd|auth|credential)"#, options: .regularExpression) != nil {
+            else if let eq = t.firstIndex(of: "="), !t.contains("://"),
+                    String(t[..<eq]).range(of: #"(?i)(key|token|secret|password|passwd|auth|credential)"#, options: .regularExpression) != nil {
                 t = String(t[...eq]) + "***"
             }
+            t = t.replacingOccurrences(of: #"(?i)([?&](?:api_?key|token|secret|key|auth|access_token)=)[^&\s"']+"#, with: "$1***", options: .regularExpression)
             t = t.replacingOccurrences(of: #"://[^/@\s]+@"#, with: "://***@", options: .regularExpression)
-            t = t.replacingOccurrences(of: #"\b(sk|ghp|gho|xox[a-z]|glpat|AIza|AKIA)[A-Za-z0-9_\-]{8,}"#, with: "***", options: .regularExpression)
+            t = t.replacingOccurrences(of: #"\b(?:sk|ark|ghp|gho|ghs|github_pat|xox[a-z]|glpat|AIza|AKIA)[A-Za-z0-9_\-]{8,}"#, with: "***", options: .regularExpression)
+            t = t.replacingOccurrences(of: #"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?"#, with: "***", options: .regularExpression)
+            t = t.replacingOccurrences(of: #"/Users/[^/\s"']+/"#, with: "~/", options: .regularExpression)
             out.append(t)
         }
         return out.joined(separator: " ")
@@ -118,6 +125,7 @@ extension ProcessScanner {
         guard bytes > 0 else { return false }
         var pids = [pid_t](repeating: 0, count: Int(bytes) / MemoryLayout<pid_t>.size + 32)
         let got = proc_listpids(UInt32(PROC_UID_ONLY), uid, &pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+        guard got > 0 else { return false }
         for pid in pids.prefix(Int(got) / MemoryLayout<pid_t>.size) where pid > 0 {
             let fdBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
             guard fdBytes > 0 else { continue }
@@ -204,35 +212,37 @@ extension ProcessScanner {
         let cmd: String
     }
 
-    /// 一批 pid 的 cwd（一次 lsof 拿完）
+    /// 一批 pid 的 cwd（原生 `proc_pidinfo(PROC_PIDVNODEPATHINFO)`，零子进程）
     func cwds(of pids: [Int]) -> [Int: String] {
         guard !pids.isEmpty else { return [:] }
-        let out = execute("lsof -p \(pids.map(String.init).joined(separator: ",")) -a -d cwd -Fpn 2>/dev/null")
         var map: [Int: String] = [:]
-        var cur = 0
-        for line in out.components(separatedBy: "\n") {
-            if line.hasPrefix("p") { cur = Int(line.dropFirst()) ?? 0 }
-            else if line.hasPrefix("n"), cur != 0 { map[cur] = String(line.dropFirst()) }
+        let expected = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        for pid in pids where pid > 0 {
+            var info = proc_vnodepathinfo()
+            let got = proc_pidinfo(Int32(pid), PROC_PIDVNODEPATHINFO, 0, &info, expected)
+            guard got == expected else { continue }
+            let path = withUnsafeBytes(of: info.pvi_cdir.vip_path) { raw -> String in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: CChar.self) else { return "" }
+                let len = strnlen(base, raw.count)
+                guard len > 0 else { return "" }
+                return String(decoding: raw.prefix(len), as: UTF8.self)
+            }
+            if !path.isEmpty { map[pid] = path }
         }
         return map
     }
 
-    /// 进程已运行秒数（ps etime）
+    /// 进程已运行秒数（原生 `proc_pidinfo(PROC_PIDTBSDINFO)`，零子进程）
     func ages(of pids: [Int]) -> [Int: Int] {
         guard !pids.isEmpty else { return [:] }
-        let out = execute("ps -o pid=,etime= -p \(pids.map(String.init).joined(separator: ","))")
         var map: [Int: Int] = [:]
-        for line in out.components(separatedBy: "\n") {
-            let f = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            guard f.count >= 2, let pid = Int(f[0]) else { continue }
-            // etime: [[dd-]hh:]mm:ss
-            var secs = 0
-            let main = f[1].split(separator: "-")
-            if main.count == 2 { secs += (Int(main[0]) ?? 0) * 86400 }
-            let parts = (main.last ?? "").split(separator: ":").map { Int($0) ?? 0 }
-            if parts.count == 3 { secs += parts[0] * 3600 + parts[1] * 60 + parts[2] }
-            else if parts.count == 2 { secs += parts[0] * 60 + parts[1] }
-            map[pid] = secs
+        let now = Int64(Date().timeIntervalSince1970)
+        let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
+        for pid in pids where pid > 0 {
+            var bsd = proc_bsdinfo()
+            let got = proc_pidinfo(Int32(pid), PROC_PIDTBSDINFO, 0, &bsd, expected)
+            guard got == expected, bsd.pbi_start_tvsec > 0 else { continue }
+            map[pid] = max(0, Int(now - Int64(bsd.pbi_start_tvsec)))
         }
         return map
     }
@@ -248,7 +258,7 @@ extension ProcessScanner {
 
     func readProcs() -> [Int: RawProc] {
         var procs: [Int: RawProc] = [:]
-        let out = execute("ps -axo pid,ppid,rss,command")
+        let out = execBinary("/bin/ps", ["-axo", "pid,ppid,rss,command"], timeout: 6)
         for line in out.components(separatedBy: "\n").dropFirst() {
             let t = line.trimmingCharacters(in: .whitespaces)
             if t.isEmpty { continue }

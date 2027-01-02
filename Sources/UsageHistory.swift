@@ -70,6 +70,10 @@ public final class UsageHistory {
         public var priceCurrency = ""
         public var cost: Double?
         public var costBySource: [String: Double] = [:]
+        public var dailyCost: [String: Double] = [:]
+        public var dailyCostBySource: [String: [String: Double]] = [:]
+        public var dailyUnpriced: [String: Int] = [:]
+        public var dailyUnpricedBySource: [String: [String: Int]] = [:]
         public var unpricedModels = 0
         public var unpricedBySource: [String: Int] = [:]
         public var cumulativeTurns = 0
@@ -92,15 +96,108 @@ public final class UsageHistory {
     /// 经记账代理的上游（"API · GLM" 这类）：同一请求多半已在 CLI 日志里，不进总数
     public static func isProxySource(_ source: String) -> Bool { source.hasPrefix("API") }
 
+    public struct ModelShare: Identifiable, Equatable {
+        public var id: String { model }
+        public let model: String
+        public let usage: ModelTotals
+    }
+
+    public struct RangeSummary: Equatable {
+        public let aggregate: Totals
+        public let activeDays: Int
+        public let cost: Double?
+        public let unpricedModels: Int
+        public let earliestDate: String?
+        public let models: [ModelShare]
+        public let totalsBySource: [String: Totals]
+        public let costBySource: [String: Double]
+        public let unpricedBySource: [String: Int]
+        public let cliTokenTotal: Int64
+    }
+
     /// 某一天各模型的用量（只算 CLI 日志，和总数同口径），按 token 从多到少。
     /// 同名模型跨 Claude / Codex 来源合并。这是 token 构成，不是订阅额度占比。
     public static func modelMix(_ day: Day?) -> [(model: String, usage: ModelTotals)] {
+        modelMix(days: day.map { [$0] } ?? [])
+    }
+
+    /// 多天合并的模型构成（只算 CLI 日志，和总数同口径）。
+    public static func modelMix(days: [Day]) -> [(model: String, usage: ModelTotals)] {
         var merged: [String: ModelTotals] = [:]
-        for (source, totals) in day?.sources ?? [:] where !isProxySource(source) {
-            for (model, usage) in totals.models { merged[model, default: ModelTotals()].add(usage) }
+        for day in days {
+            for (source, totals) in day.sources where !isProxySource(source) {
+                for (model, usage) in totals.models { merged[model, default: ModelTotals()].add(usage) }
+            }
         }
         return merged.map { (model: $0.key, usage: $0.value) }
             .sorted { $0.usage.tokenTotal == $1.usage.tokenTotal ? $0.model < $1.model : $0.usage.tokenTotal > $1.usage.tokenTotal }
+    }
+
+    /// 按时间范围（`1` / `7` / `30` 天，或 `nil` 全部）聚合统计页 KPI、token 分布与模型构成（纯函数，零 I/O）。
+    public static func windowSummary(snapshot: Snapshot, rangeDays: Int?,
+                                     now: TimeInterval = Date().timeIntervalSince1970) -> RangeSummary {
+        guard let daysCount = rangeDays, daysCount > 0 else {
+            return RangeSummary(
+                aggregate: snapshot.aggregate,
+                activeDays: snapshot.activeDays,
+                cost: snapshot.cost,
+                unpricedModels: snapshot.unpricedModels,
+                earliestDate: snapshot.earliestDate,
+                models: modelMix(days: snapshot.days).map { ModelShare(model: $0.model, usage: $0.usage) },
+                totalsBySource: snapshot.totals,
+                costBySource: snapshot.costBySource,
+                unpricedBySource: snapshot.unpricedBySource,
+                cliTokenTotal: snapshot.tokenTotal
+            )
+        }
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: Date(timeIntervalSince1970: now))
+        let startDate = cal.date(byAdding: .day, value: -(daysCount - 1), to: todayStart) ?? todayStart
+        let cutoff = dayKey(timestamp: startDate.timeIntervalSince1970)
+        let filtered = snapshot.days.filter { $0.date >= cutoff }
+
+        var agg = Totals()
+        var bySource: [String: Totals] = [:]
+        var active = 0
+        var costSum = 0.0
+        var hasCost = false
+        var costBySrc: [String: Double] = [:]
+        var unpriced = 0
+        var unpricedBySrc: [String: Int] = [:]
+        for day in filtered {
+            var dayTotal: Int64 = 0
+            for (source, totals) in day.sources {
+                bySource[source, default: Totals()].merge(totals)
+                bySource[source]?.sessions += totals.sessions
+                if !isProxySource(source) {
+                    agg.merge(totals)
+                    agg.sessions += totals.sessions
+                    dayTotal += totals.tokenTotal
+                }
+            }
+            if dayTotal > 0 { active += 1 }
+            if let c = snapshot.dailyCost[day.date] { costSum += c; hasCost = true }
+            if let srcCosts = snapshot.dailyCostBySource[day.date] {
+                for (src, val) in srcCosts { costBySrc[src, default: 0] += val }
+            }
+            unpriced += snapshot.dailyUnpriced[day.date, default: 0]
+            if let srcUnp = snapshot.dailyUnpricedBySource[day.date] {
+                for (src, cnt) in srcUnp { unpricedBySrc[src, default: 0] += cnt }
+            }
+        }
+        let shares = modelMix(days: filtered).map { ModelShare(model: $0.model, usage: $0.usage) }
+        return RangeSummary(
+            aggregate: agg,
+            activeDays: active,
+            cost: hasCost ? costSum : nil,
+            unpricedModels: unpriced,
+            earliestDate: filtered.first?.date,
+            models: shares,
+            totalsBySource: bySource,
+            costBySource: costBySrc,
+            unpricedBySource: unpricedBySrc,
+            cliTokenTotal: agg.tokenTotal
+        )
     }
 
     /// 同值同档，零日留空；档位只由非零日的最近秩分位数决定。
@@ -111,9 +208,22 @@ public final class UsageHistory {
         return values.map { value in value <= 0 ? 0 : 1 + thresholds.filter { value > $0 }.count }
     }
 
+    private static let dayCalLock = NSLock()
+    private static var dayCalCache: [String: Calendar] = [:]
+
     public static func dayKey(timestamp: TimeInterval, timeZone: TimeZone = .current) -> String {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = timeZone
+        dayCalLock.lock()
+        let key = timeZone.identifier
+        let cal: Calendar
+        if let existing = dayCalCache[key] {
+            cal = existing
+        } else {
+            var c = Calendar(identifier: .gregorian)
+            c.timeZone = timeZone
+            dayCalCache[key] = c
+            cal = c
+        }
+        dayCalLock.unlock()
         let c = cal.dateComponents([.year, .month, .day], from: Date(timeIntervalSince1970: timestamp))
         return String(format: "%04d-%02d-%02d", c.year!, c.month!, c.day!)
     }
@@ -173,12 +283,13 @@ public final class UsageHistory {
 
     /// 每个日志文件的贡献：近 `recentWindow` 内是逐条记录（作息画像要用），更早的折成「天 × 来源」汇总。
     /// 按文件存而不是全局存：日志被重写时能精确撤销这个文件的全部贡献，会话数也还能按文件算。
-    /// Claude 不折叠：续接 / 分叉会话会把同一请求复制进别的文件，跨文件按「时间戳最新的那份」去重必须看到逐条记录
-    /// （折叠后再去重会随折叠顺序、文件重写而丢账或重复）。Codex / API 没有跨文件副本，占记录的大头，折它们就够省。
+    /// Claude 全部保留逐条记录：续接 / 分叉会话会把同一请求复制进别的文件，跨文件按「时间戳最新的那份」去重必须看到逐条记录
+    /// （与 `docs/PROTOCOL.md` 一致）。Codex / API 没有跨文件副本，占记录的大头，折它们就够省。
     struct FileState: Codable {
         var source: String
         var model = "?"
         var size: UInt64 = 0
+        var inode: UInt64 = 0
         var mtime: TimeInterval = 0
         var offset: UInt64 = 0
         var head = ""
@@ -191,12 +302,13 @@ public final class UsageHistory {
         var gone = false
 
         init(source: String) { self.source = source }
-        // v3 缓存没有 folded 字段：缺了就当空，别让整个历史解码失败
+        // v3 / 旧 v4 缓存可能没有 folded 或 inode 字段：缺了就当空，不升版本号避免全量重扫
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             source = try c.decode(String.self, forKey: .source)
             model = try c.decodeIfPresent(String.self, forKey: .model) ?? "?"
             size = try c.decodeIfPresent(UInt64.self, forKey: .size) ?? 0
+            inode = try c.decodeIfPresent(UInt64.self, forKey: .inode) ?? 0
             mtime = try c.decodeIfPresent(TimeInterval.self, forKey: .mtime) ?? 0
             offset = try c.decodeIfPresent(UInt64.self, forKey: .offset) ?? 0
             head = try c.decodeIfPresent(String.self, forKey: .head) ?? ""
@@ -237,7 +349,10 @@ public final class UsageHistory {
     private let home: String
     private let cachePath: String
     private var timer: DispatchSourceTimer?
+    private var lastScanCompletedAt: TimeInterval = 0
+    private var manualRefreshQueued = false
     private var started = false
+    private var panelVisible = false
     private var loaded = false
     private var errors: Set<String> = []
     private var cache = DiskCache()
@@ -269,13 +384,54 @@ public final class UsageHistory {
         guard !started else { lock.unlock(); return }
         started = true
         lock.unlock()
+        rescheduleTimer(interval: 900, immediate: true)
+    }
+
+    /// 面板关闭时降频至 15 分钟一次；打开时切回 5 分钟一次。
+    public func setPanelVisible(_ visible: Bool) {
+        lock.lock()
+        guard panelVisible != visible else { lock.unlock(); return }
+        panelVisible = visible
+        let active = started
+        lock.unlock()
+        if active { rescheduleTimer(interval: visible ? 300 : 900, immediate: false) }
+    }
+
+    private func rescheduleTimer(interval: TimeInterval, immediate: Bool) {
         worker.async { [weak self] in
             guard let self else { return }
+            self.timer?.cancel()
+            let initialDelay: TimeInterval
+            if immediate {
+                initialDelay = 0
+            } else if self.lastScanCompletedAt > 0 {
+                let elapsed = max(0, self.clock() - self.lastScanCompletedAt)
+                initialDelay = max(1, interval - elapsed)
+            } else {
+                initialDelay = interval
+            }
             let timer = DispatchSource.makeTimerSource(queue: self.worker)
-            timer.schedule(deadline: .now(), repeating: 300)
+            timer.schedule(deadline: .now() + initialDelay, repeating: interval)
             timer.setEventHandler { [weak self] in self?.scan() }
             self.timer = timer
             timer.resume()
+        }
+    }
+
+    /// 供统计页手动刷新：在串行队列内合并重复触发，避免并发堆积。
+    public func refreshNow() {
+        lock.lock()
+        guard !manualRefreshQueued else { lock.unlock(); return }
+        manualRefreshQueued = true
+        lock.unlock()
+        worker.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.lock.lock()
+                self.manualRefreshQueued = false
+                self.lock.unlock()
+            }
+            self.scan()
         }
     }
 
@@ -285,47 +441,72 @@ public final class UsageHistory {
         return cached
     }
 
+    /// 供无头 `--json` 只读加载已有 `usage-daily.json` 缓存计算作息画像（不迁移、不挪文件、不写盘、不扫日志）。
+    public func cachedSnapshotFromDisk() -> Snapshot {
+        let current = snapshot()
+        if current.capturedAt > 0 { return current }
+        struct Header: Decodable { var version: Int }
+        guard let raw = try? Data(contentsOf: URL(fileURLWithPath: cachePath)),
+              let header = try? JSONDecoder().decode(Header.self, from: raw),
+              header.version == DiskCache.currentVersion,
+              let decoded = try? JSONDecoder().decode(DiskCache.self, from: raw) else {
+            return Snapshot()
+        }
+        let temp = UsageHistory(home: home, cachePath: cachePath)
+        temp.cache = decoded
+        var snap = temp.summarize()
+        snap.capturedAt = decoded.updatedAt
+        return snap
+    }
+
     /// 自测的临时日志树也走真实增量路径，和定时扫描共用串行队列。
     func scanNowForTesting() { worker.sync { scan() } }
 
     private func scan() {
-        errors = []
-        publishProgress(0, total: 0)
-        loadCache()
-        let paths = discoverFiles()
-        publishProgress(0, total: paths.count)
-        for (index, item) in paths.enumerated() {
-            autoreleasepool { process(item.path, source: item.source) }
-            publishProgress(index + 1, total: paths.count)
+        autoreleasepool {
+            errors = []
+            publishProgress(0, total: 0)
+            loadCache()
+            let paths = discoverFiles()
+            publishProgress(0, total: paths.count)
+            for (index, item) in paths.enumerated() {
+                autoreleasepool { process(item.path, source: item.source) }
+                publishProgress(index + 1, total: paths.count)
+            }
+            fold(livePaths: Set(paths.map(\.path)), now: clock())
+            var result = summarize()
+            result.processedFiles = paths.count
+            result.totalFiles = paths.count
+            for source in ["Claude", "Codex"] where !paths.contains(where: { $0.source == source }) {
+                result.sourceNotes[source] = result.totals[source] == nil ? L("未检测到本机会话日志", "No local session logs found") : L("日志已移除，显示已缓存历史", "Logs removed; showing cached history")
+            }
+            cache.updatedAt = clock()
+            if dirty, cache.updatedAt - savedAt >= Self.saveEvery {
+                if saveCache() {
+                    dirty = false
+                    savedAt = cache.updatedAt
+                }
+            }
+            result.capturedAt = cache.updatedAt
+            result.error = errors.sorted().joined(separator: "；")
+            lastScanCompletedAt = cache.updatedAt
+            lock.lock()
+            let old = cached
+            cached = result
+            lock.unlock()
+            withExtendedLifetime(old) {}
+            log.notice("历史汇总完成：\(paths.count) 文件，\(result.days.count) 天，跳过 \(result.skippedRecords) 条不完整记录")
         }
-        fold(livePaths: Set(paths.map(\.path)), now: clock())
-        var result = summarize()
-        result.processedFiles = paths.count
-        result.totalFiles = paths.count
-        for source in ["Claude", "Codex"] where !paths.contains(where: { $0.source == source }) {
-            result.sourceNotes[source] = result.totals[source] == nil ? L("未检测到本机会话日志", "No local session logs found") : L("日志已移除，显示已缓存历史", "Logs removed; showing cached history")
-        }
-        cache.updatedAt = clock()
-        if dirty, cache.updatedAt - savedAt >= Self.saveEvery {
-            saveCache()
-            dirty = false
-            savedAt = cache.updatedAt
-        }
-        result.capturedAt = cache.updatedAt
-        result.error = errors.sorted().joined(separator: "；")
-        lock.lock()
-        let old = cached
-        cached = result
-        lock.unlock()
-        withExtendedLifetime(old) {}
-        log.notice("历史汇总完成：\(paths.count) 文件，\(result.days.count) 天，跳过 \(result.skippedRecords) 条不完整记录")
     }
 
     private func discoverFiles() -> [(path: String, source: String)] {
         let fm = FileManager.default
+        var roots: [(path: String, source: String)] = ProcessScanner.claudeConfigDirs(home: home).map { ("\($0)/projects", "Claude") }
+        roots.append(("\(home)/.codex/sessions", "Codex"))
+        var seen = Set<String>()
         var result: [(path: String, source: String)] = []
-        for (suffix, source) in [(".claude/projects", "Claude"), (".codex/sessions", "Codex")] {
-            let root = URL(fileURLWithPath: "\(home)/\(suffix)")
+        for (rootPath, source) in roots {
+            let root = URL(fileURLWithPath: rootPath)
             guard fm.fileExists(atPath: root.path) else { continue }
             guard let en = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey], errorHandler: { _, _ in
                 self.errors.insert(L("部分日志目录无法读取，汇总可能不完整", "Some log directories could not be read; summary may be incomplete"))
@@ -334,11 +515,13 @@ public final class UsageHistory {
             for case let url as URL in en where url.pathExtension == "jsonl" {
                 guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
                       values.isRegularFile == true, values.isSymbolicLink != true else { continue }
-                result.append((url.path, source))
+                if seen.insert(url.path).inserted {
+                    result.append((url.path, source))
+                }
             }
         }
         let api = "\(home)/.config/vibegauge/api-calls.jsonl"
-        if fm.fileExists(atPath: api) { result.append((api, "API")) }
+        if fm.fileExists(atPath: api), seen.insert(api).inserted { result.append((api, "API")) }
         return result.sorted { $0.path < $1.path }
     }
 
@@ -346,28 +529,53 @@ public final class UsageHistory {
         do {
             let attrs = try FileManager.default.attributesOfItem(atPath: path)
             guard let mod = attrs[.modificationDate] as? Date, let size = (attrs[.size] as? NSNumber)?.uint64Value else { throw CocoaError(.fileReadUnknown) }
+            let mtime = mod.timeIntervalSince1970
+            let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+            // 快速跳过未变动文件：不再对数千个旧 jsonl 无条件 open + read(256) + SHA256
+            if let existing = cache.files[path],
+               existing.source == source, !existing.gone,
+               existing.size == size, existing.mtime == mtime,
+               existing.inode != 0, existing.inode == inode {
+                return
+            }
             let fh = try FileHandle(forReadingFrom: URL(fileURLWithPath: path))
             defer { try? fh.close() }
             let head = try fh.read(upToCount: 256) ?? Data()
             var state = cache.files[path] ?? FileState(source: source)
             let oldHead = Self.fingerprint(Data(head.prefix(Int(min(256, state.size)))))
-            let rewritten = state.offset > size || size < state.size || (!state.head.isEmpty && oldHead != state.head)
-                || (size == state.size && mod.timeIntervalSince1970 != state.mtime)
+            let contentChanged = state.offset > size || size < state.size || (!state.head.isEmpty && oldHead != state.head)
             if state.gone {
                 state.gone = false
                 // 日志删过、同名文件又出现且内容不是原来那份（如代理重建 api-calls.jsonl）：旧一代的账挪到归档键下保留。
-                // 内容还是原来那份（上次只是没遍历到）就接着增量读，不能归档后又从头读一遍
-                if rewritten {
+                // 内容还是原来那份（上次只是没遍历到，或仅 mtime/inode 变）就接着增量读，不能归档后又从头读一遍
+                if contentChanged {
                     cache.files["\(path)#gone-\(Int(clock()))"] = state
                     state = FileState(source: source)
                 }
+            } else if state.source == "API", contentChanged, (!state.records.isEmpty || !state.folded.isEmpty) {
+                // api-calls.jsonl 内容确实被轮转/重建：保留旧代际历史账
+                var archived = state
+                archived.gone = true
+                cache.files["\(path)#gone-\(Int(clock()))"] = archived
+                state = FileState(source: source)
             }
-            if state.source != source || rewritten { state = FileState(source: source) }
-            if state.size == size, state.mtime == mod.timeIntervalSince1970, state.head == Self.fingerprint(head) { return }
+            if state.source != source || contentChanged { state = FileState(source: source) }
+            // 仅 mtime 变或等内容原子替换（inode 变但 size 与头部指纹一致）：刷新元数据后直接返回，不归档不重计
+            if state.size == size, !contentChanged, (state.head.isEmpty || oldHead == state.head) {
+                let headFP = Self.fingerprint(head)
+                if state.inode != inode || state.mtime != mtime || state.head != headFP {
+                    state.inode = inode
+                    state.mtime = mtime
+                    state.head = headFP
+                    cache.files[path] = state
+                    dirty = true
+                }
+                return
+            }
             try fh.seek(toOffset: state.offset)
             try readNewLines(fh, state: &state, size: size)
             state.head = Self.fingerprint(head)
-            state.size = size; state.mtime = mod.timeIntervalSince1970
+            state.size = size; state.mtime = mtime; state.inode = inode
             cache.files[path] = state
             dirty = true
         } catch { errors.insert(L("部分日志无法读取，保留上次汇总并等待重试", "Some logs could not be read; keeping the previous summary and retrying")) }
@@ -423,8 +631,9 @@ public final class UsageHistory {
         }
     }
 
-    /// 把旧记录折成按天汇总：日志已删的整个文件折掉，还在的只折 recentWindow 之前的。Claude 不折（见 FileState）。
-    /// ponytail: 折叠时按当时时区分天，之后改时区不会重新分桶；要精确再存 UTC 小时桶。
+    /// 把旧记录折成按天汇总：
+    /// - Codex / API：已删文件全折，存活文件折 `recentWindow` 之前的；
+    /// - Claude：全部保留逐条记录（与 `docs/PROTOCOL.md` 一致），确保未来续接/分叉会话复制旧 `requestId` 时跨文件去重准确无误。
     func fold(livePaths: Set<String>, now: TimeInterval) {
         let cutoff = now - Self.recentWindow
         for path in cache.files.keys.sorted() {
@@ -528,15 +737,22 @@ public final class UsageHistory {
         let dest = (cachePath as NSString).deletingPathExtension + ".\(tag).json"
         do { try FileManager.default.moveItem(atPath: cachePath, toPath: dest); return true } catch { readOnly = true; return false }
     }
-    private func saveCache() {
-        guard !readOnly else { return }
-        do {
-            let url = URL(fileURLWithPath: cachePath)
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.deletingLastPathComponent().path)
-            try JSONEncoder().encode(cache).write(to: url, options: [.atomic])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cachePath)
-        } catch { errors.insert(L("历史缓存保存失败，重启后需重新汇总", "History cache could not be saved; restart will rebuild the summary")) }
+    @discardableResult
+    private func saveCache() -> Bool {
+        guard !readOnly else { return false }
+        return autoreleasepool {
+            do {
+                let url = URL(fileURLWithPath: cachePath)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.deletingLastPathComponent().path)
+                try JSONEncoder().encode(cache).write(to: url, options: [.atomic])
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cachePath)
+                return true
+            } catch {
+                errors.insert(L("历史缓存保存失败，重启后需重新汇总", "History cache could not be saved; restart will rebuild the summary"))
+                return false
+            }
+        }
     }
     private func readJSON(_ path: String) -> [String: Any]? {
         guard FileManager.default.fileExists(atPath: path) else { return nil }
@@ -562,12 +778,17 @@ public final class UsageHistory {
         for (path, state) in cache.files {
             result.skippedRecords += state.skipped
             result.cumulativeTurns += state.foldedCumulative
-            if state.source == "Claude" { claudeFiles[path] = Array(state.records.values) }
-            else { records.append(contentsOf: state.records.values) }
-            for record in state.records.values {
-                let day = Self.dayKey(timestamp: record.timestamp)
-                sessions[record.source, default: []].insert(path)
-                dailySessions[day, default: [:]][record.source, default: []].insert(path)
+            if state.source == "Claude" {
+                claudeFiles[path] = Array(state.records.values)
+                // Claude 会话数仍按存在记录的文件计（保留 `--fork-session` 旧会话语义），每日会话数在去重后按胜出记录计
+                if !state.records.isEmpty { sessions["Claude", default: []].insert(path) }
+            } else {
+                records.append(contentsOf: state.records.values)
+                for record in state.records.values {
+                    let day = Self.dayKey(timestamp: record.timestamp)
+                    sessions[record.source, default: []].insert(path)
+                    dailySessions[day, default: [:]][record.source, default: []].insert(path)
+                }
             }
             for (day, bySource) in state.folded {
                 for (source, totals) in bySource {
@@ -578,7 +799,21 @@ public final class UsageHistory {
                 }
             }
         }
-        records.append(contentsOf: Self.deduplicateClaude(claudeFiles).values)
+        // Claude 跨文件去重后记下胜出记录与所属文件，避免 fork 复制把旧日期的每日会话数虚增
+        var dedupedClaude: [String: (record: Record, path: String)] = [:]
+        for path in claudeFiles.keys.sorted() {
+            var latest: [String: Record] = [:]
+            for record in claudeFiles[path] ?? [] { latest[record.id] = record }
+            for (id, record) in latest {
+                if let old = dedupedClaude[id], old.record.timestamp >= record.timestamp { continue }
+                dedupedClaude[id] = (record, path)
+            }
+        }
+        for item in dedupedClaude.values {
+            let day = Self.dayKey(timestamp: item.record.timestamp)
+            dailySessions[day, default: [:]]["Claude", default: []].insert(item.path)
+            records.append(item.record)
+        }
         for record in records {
             let day = Self.dayKey(timestamp: record.timestamp)
             buckets[day, default: [:]][record.source, default: Totals()].add(record)
@@ -587,15 +822,22 @@ public final class UsageHistory {
         }
         let now = clock()
         let hourCal = Calendar.current
-        for record in records where record.timestamp > now - 8 * 86400 && !Self.isProxySource(record.source) {
-            let d = Date(timeIntervalSince1970: record.timestamp)
-            let key = Self.dayKey(timestamp: record.timestamp) + "#\(hourCal.component(.hour, from: d))"
-            result.hourlyTokens[key, default: 0] += record.usage.tokenTotal
+        let recentHorizon = now - 8 * 86400
+        var recentTimestampsBySource: [String: [TimeInterval]] = [:]
+        var allCLIRecentTimestamps: [TimeInterval] = []
+        for record in records where record.timestamp > recentHorizon {
+            recentTimestampsBySource[record.source, default: []].append(record.timestamp)
+            if !Self.isProxySource(record.source) {
+                allCLIRecentTimestamps.append(record.timestamp)
+                let d = Date(timeIntervalSince1970: record.timestamp)
+                let key = Self.dayKey(timestamp: record.timestamp) + "#\(hourCal.component(.hour, from: d))"
+                result.hourlyTokens[key, default: 0] += record.usage.tokenTotal
+            }
         }
-        for (source, recs) in Dictionary(grouping: records, by: \.source) {
-            result.hourCounts[source] = ActivityProfile.hourCounts(recs.map(\.timestamp), now: now)
+        for (source, timestamps) in recentTimestampsBySource {
+            result.hourCounts[source] = ActivityProfile.hourCounts(timestamps, now: now)
         }
-        result.hourCounts["*"] = ActivityProfile.hourCounts(records.filter { !Self.isProxySource($0.source) }.map(\.timestamp), now: now)
+        result.hourCounts["*"] = ActivityProfile.hourCounts(allCLIRecentTimestamps, now: now)
         for source in result.totals.keys { result.totals[source]?.sessions = sessions[source]?.count ?? 0 }
         for day in buckets.keys {
             for source in buckets[day]!.keys { buckets[day]?[source]?.sessions = dailySessions[day]?[source]?.count ?? 0 }
@@ -624,6 +866,34 @@ public final class UsageHistory {
                     if inTotal { result.unpricedModels += 1 }
                     result.unpricedBySource[source, default: 0] += 1
                 }
+            }
+        }
+        if result.hasPriceTable {
+            for day in result.days {
+                var dayCost = 0.0
+                var hasDayCost = false
+                var dayUnpriced = 0
+                var srcCosts: [String: Double] = [:]
+                var srcUnpriced: [String: Int] = [:]
+                for (source, totals) in day.sources {
+                    let inTotal = !Self.isProxySource(source)
+                    for (model, usage) in totals.models {
+                        if let cost = price.cost(model: model, ctx: usage.ctx, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, out: usage.out) {
+                            srcCosts[source, default: 0] += cost
+                            if inTotal {
+                                dayCost += cost
+                                hasDayCost = true
+                            }
+                        } else {
+                            srcUnpriced[source, default: 0] += 1
+                            if inTotal { dayUnpriced += 1 }
+                        }
+                    }
+                }
+                if hasDayCost { result.dailyCost[day.date] = dayCost }
+                if !srcCosts.isEmpty { result.dailyCostBySource[day.date] = srcCosts }
+                if dayUnpriced > 0 { result.dailyUnpriced[day.date] = dayUnpriced }
+                if !srcUnpriced.isEmpty { result.dailyUnpricedBySource[day.date] = srcUnpriced }
             }
         }
         return result

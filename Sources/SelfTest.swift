@@ -13,6 +13,7 @@ fileprivate func precondition(_ ok: @autoclosure () -> Bool, _ message: @autoclo
 // 新逻辑配一条 precondition：逻辑坏了它就失败。
 enum SelfTest {
     static func run() {
+        precondition(AIMemoryTracker.selfTest())
         precondition(Fmt.modelDisplayName("claude-fable-5-1") == "Fable 5.1")
         precondition(Fmt.modelDisplayName("claude-opus-5") == "Opus 5")
         precondition(Fmt.modelDisplayName("claude-sonnet-4-5-20250929") == "Sonnet 4.5")
@@ -120,7 +121,7 @@ enum SelfTest {
             var rolling = hot; rolling.isRolling = true
             let found = ForecastCandidate.find(in: [("Claude|5h", "Claude", "5h", hot, nil), ("Codex|5h", "Codex", "5h", calm, nil), ("Grok|5h", "Grok", "5h", stale, nil),
                                                     ("api|5h", "API", "5h", rolling, nil), ("X|5h", "X", "5h", nil, nil)], now: t)
-            precondition(found.map(\.key) == ["forecast:Claude|5h@\(Int(t + 7200))"], "候选：\(found.map(\.key))")
+            precondition(found.map(\.key) == ["forecast:Claude|5h@\(ForecastCandidate.resetBucket(t + 7200))"], "候选：\(found.map(\.key))")
             // 键不含显示文案：换界面语言 / 标题变化不会重报
             precondition(ForecastCandidate.find(in: [("Claude|5h", "Claude", "五小时", hot, nil)], now: t).first?.key == found.first?.key)
             precondition(abs((found.first?.exhaustAt ?? 0) - (t + 2400)) < 1)
@@ -889,7 +890,7 @@ enum SelfTest {
             try Data("x\n\(long)\ny\npartial".utf8).write(to: url)
             let fh = try FileHandle(forReadingFrom: url); defer { try? fh.close() }
             var got: [(Int, UInt64)] = []
-            let size = UInt64(try FileManager.default.attributesOfItem(atPath: url.path)[.size] as! NSNumber)
+            let size = UInt64(truncating: try FileManager.default.attributesOfItem(atPath: url.path)[.size] as! NSNumber)
             let end = try LineReader.read(fh, from: 0, to: size) { line, offset in got.append((line.count, offset)) }
             precondition(got.map(\.0) == [1, 1_500_000, 1] && got.map(\.1) == [0, 2, 1_500_003] && end == 1_500_005, "分块读取：\(got) end=\(end)")
             let resumed = try LineReader.read(fh, from: end, to: size) { _, _ in preconditionFailure("半行不能交出") }
@@ -998,5 +999,432 @@ enum SelfTest {
         } catch { preconditionFailure("历史缓存迁移自测失败：\(error)") }
 
         SelfTestFixtures.run()
+
+        // v1.4 回归自测：PID 复用防护、plist 转义、Hook 引号路径、netstat utun 列偏移、Wi-Fi、DNS、IPv4-mapped IPv6、脱敏、预测边界、Codex 周窗、nvm 排序、JSON 导出、静默时段、推荐条
+        do {
+            let target = OrphanProc(pid: 4242, cmd: "/usr/bin/node server.js", memMB: 120, service: "svc", startTime: 1000)
+            let live = ProcessScanner.RawProc(pid: 4242, ppid: 1, memMB: 120, cmd: "/usr/bin/node server.js")
+            precondition(ProcessScanner.matchesTarget(target, live: live, liveStartTime: 1000, listening: []))
+            precondition(!ProcessScanner.matchesTarget(target, live: live, liveStartTime: 1001, listening: []), "PID 复用应跳过")
+            precondition(!ProcessScanner.matchesTarget(target, live: live, liveStartTime: nil, listening: []), "启动时刻缺失应跳过")
+            precondition(!ProcessScanner.matchesTarget(target, live: live, liveStartTime: 1000, listening: [4242]), "监听端口应跳过")
+
+            let plist = try! ProxyManager.buildPlistData(label: "com.test.agent", scriptPath: "/tmp/a&b/<c>.py", logPath: "/tmp/l&g.log", port: 18787)
+            let parsedPlist = try! PropertyListSerialization.propertyList(from: plist, format: nil) as! [String: Any]
+            precondition((parsedPlist["ProgramArguments"] as? [String])?.contains("/tmp/a&b/<c>.py") == true)
+
+            let quotedHook: [String: Any] = [
+                "hooks": [
+                    "PermissionRequest": [["hooks": [["type": "command", "command": "/usr/bin/python3 \"/Users/a b/.config/vibegauge/vibegauge-statusline.py\" --hook claude"]]]],
+                    "Notification": [["hooks": [["type": "command", "command": "/usr/bin/python3 \"/Users/a b/.config/vibegauge/vibegauge-statusline.py\" --hook claude"]]]]
+                ]
+            ]
+            precondition(StatuslineBridge.hooksConnected(in: quotedHook))
+            let matchedHook: [String: Any] = [
+                "hooks": [
+                    "PermissionRequest": [["matcher": "Bash", "hooks": [["type": "command", "command": "/usr/bin/python3 \"/Users/a b/.config/vibegauge/vibegauge-statusline.py\" --hook claude"]]]],
+                    "Notification": [["matcher": "*", "hooks": [["type": "command", "command": "/usr/bin/python3 \"/Users/a b/.config/vibegauge/vibegauge-statusline.py\" --hook claude"]]]]
+                ]
+            ]
+            precondition(!StatuslineBridge.hooksConnected(in: matchedHook), "带 matcher 的 hook 不算完整连接")
+
+            let utunTable = """
+            Name  Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
+            utun0 1500  <Link#19>                        1000  0        4444444    500   0        2222222     0
+            """
+            let parsedUtun = NetworkScanner.parseNetstat(utunTable, iface: "utun0")
+            precondition(parsedUtun?.input == 4444444 && parsedUtun?.output == 2222222, "utun 缺 Address 列时字节列偏移修正: \(String(describing: parsedUtun))")
+            precondition(NetworkScanner.parseConnections(["connections": NSNull()])?.allSatisfy { $0.count == 0 } == true)
+            precondition(NetworkScanner.parseWiFiName("Current Wi-Fi Network: <redacted>") == L("已连接（macOS 已隐藏名称）", "Connected (redacted by macOS)"))
+            precondition(NetworkScanner.parseWiFiName("You are not associated with an AirPort network.") == L("未连接 Wi-Fi", "Wi-Fi not connected"))
+            precondition(NetworkScanner.parseWiFiName("Current Wi-Fi Network: my-error-wifi") == "my-error-wifi")
+            precondition(dnsVerdict(["172.19.0.2"]) == .unknown)
+            precondition(dnsVerdict(["198.18.0.2", "fdfe:dcba:9876::2"]) == .unknown)
+            precondition(dnsVerdict(["198.18.0.2"]) == .proxyOK)
+
+            precondition(Diagnostics.maskedIP("::ffff:192.0.2.1") == "::ffff:192.0.x.x")
+            precondition(Diagnostics.maskedHost("198.51.100.9:8080") == "198.51.x.x")
+            precondition(Diagnostics.maskedHost("[2001:db8::1]:443") == "[2001:db8:x:x]")
+            precondition(Diagnostics.maskedHost("192.0.2.9 · a1b2") == "192.0.x.x · a1b2")
+            precondition(Diagnostics.maskedHost("api.example.com") == "api.example.com")
+
+            let redacted = ProcessScanner.redactCommand("curl https://api.example.com?foo=1&api_key=sk-abc1234567890&bar=2 ark-1234567890123456 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig /Users/alice/work")
+            precondition(!redacted.contains("sk-abc1234567890") && !redacted.contains("ark-1234567890123456") && !redacted.contains("eyJhbGciOiJIUzI1NiJ9") && !redacted.contains("/Users/alice/"), redacted)
+
+            // 预测边界：巨大 resetsAt 不卡死/溢出；0% 不误报；resetBucket 300s 量化；月窗参与
+            let baseNow: TimeInterval = 1_790_000_000
+            let hugeWin = QuotaWindow(usedPct: 50, resetsAt: 1e18, capturedAt: baseNow - 600, windowSeconds: 18000)
+            let hugeBurn = hugeWin.burn(now: baseNow)
+            precondition(hugeBurn == nil || (0...9999).contains(hugeBurn!.projectedAtReset))
+            let zeroWin = QuotaWindow(usedPct: 0, resetsAt: baseNow + 3600, capturedAt: baseNow, windowSeconds: 18000)
+            precondition(ForecastCandidate.find(in: [("z|5h", "Z", "5h", zeroWin, nil)], now: baseNow).isEmpty)
+            precondition(ForecastCandidate.resetBucket(900) == ForecastCandidate.resetBucket(1040))
+            precondition(ForecastCandidate.resetBucket(1e18) == 0)
+            let monthlyWin = QuotaWindow(usedPct: 70, resetsAt: baseNow + 20000, capturedAt: baseNow - 10000, windowSeconds: 30 * 86400)
+            precondition(monthlyWin.burn(now: baseNow) != nil)
+
+            // Codex secondary 无 window_minutes 时仍判为周窗
+            let codexNoMin = #"{"type":"event_msg","timestamp":"2026-09-18T16:00:00Z","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":12,"window_minutes":300,"resets_at":1790000000},"secondary":{"used_percent":45,"resets_at":1790400000}}}}"#
+            let codexQ = ProcessScanner.shared.parseCodexText(codexNoMin, fallbackTime: 0).buckets["codex"]
+            precondition(codexQ?.fiveHour?.usedPct == 12 && codexQ?.weekly?.usedPct == 45, "Codex secondary 缺 window_minutes 应归周窗")
+
+            precondition(OfficialQuota.sortedNvmVersions(["v9.12.0", "v22.1.0", "v18.20.3"]) == ["v22.1.0", "v18.20.3", "v9.12.0"])
+            let trailJSON = OfficialQuota.firstJSONObject(Data("{\"ok\":true} trailing noise".utf8)) as? [String: Any]
+            precondition(trailJSON?["ok"] as? Bool == true)
+
+            let pA = DetectedLLMRuntime(name: "A", isRunning: true, tier: "Pro", detail: "", fiveHour: QuotaWindow(usedPct: 20, resetsAt: baseNow + 7200, capturedAt: baseNow, windowSeconds: 18000))
+            let pB = DetectedLLMRuntime(name: "B", isRunning: true, tier: "Pro", detail: "", fiveHour: QuotaWindow(usedPct: 85, resetsAt: baseNow + 3600, capturedAt: baseNow, windowSeconds: 18000))
+            let advice = QuotaAdvisor.advise(platforms: [pA, pB], now: baseNow)
+            precondition(advice.recommended?.platform == "A" && advice.nextReset?.platform == "B")
+
+            precondition(AppDelegate.isQuietHour(hour: 23, start: 23, end: 8))
+            precondition(AppDelegate.isQuietHour(hour: 2, start: 23, end: 8))
+            precondition(!AppDelegate.isQuietHour(hour: 8, start: 23, end: 8))
+            precondition(!AppDelegate.isQuietHour(hour: 12, start: 23, end: 8))
+            precondition(!AppDelegate.isQuietHour(hour: 12, start: 9, end: 9))
+
+            var exportReport = ScanReport()
+            exportReport.detectedLLMs = [pA, pB]
+            let jsonObj = JSONExport.payload(report: exportReport, now: baseNow)
+            precondition(jsonObj["schema_version"] as? Int == 1 && (jsonObj["platforms"] as? [[String: Any]])?.count == 2)
+
+            precondition(Fmt.currency(2233.8, "USD") == "2,233.80 USD")
+            precondition(Fmt.currency(-12.5, "CNY") == "-12.50 CNY")
+            precondition(Fmt.currency(.nan, "USD") == "—")
+
+            // Codex 评审回归：P1-1 旧 Claude 文件跨 35 天后分叉复制不得重复计账；P1-2 API 同内容仅改 mtime/inode 不翻倍
+            do {
+                let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("vibegauge-review-" + UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: root) }
+                let fm = FileManager.default
+                let pdir = root.appendingPathComponent(".claude/projects/r")
+                let cdir = root.appendingPathComponent(".config/vibegauge")
+                try! fm.createDirectory(at: pdir, withIntermediateDirectories: true)
+                try! fm.createDirectory(at: cdir, withIntermediateDirectories: true)
+                func cl(_ id: String, _ ts: String, _ input: Int) -> String {
+                    #"{"type":"assistant","timestamp":"\#(ts)","requestId":"\#(id)","message":{"model":"m","usage":{"input_tokens":\#(input),"output_tokens":0}}}"# + "\n"
+                }
+                let t0 = Fmt.parseISODate("2026-09-19T00:00:00Z")!
+                let oldDate = Date(timeIntervalSince1970: t0 - 35 * 86400)
+                let aURL = pdir.appendingPathComponent("a.jsonl")
+                try! Data(cl("r", "2026-08-10T00:00:00Z", 5).utf8).write(to: aURL)
+                try! fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: aURL.path)
+                let h = UsageHistory(home: root.path); h.clock = { t0 }
+                h.scanNowForTesting()
+                precondition(h.snapshot().totals["Claude"]?.ctx == 5)
+                let bURL = pdir.appendingPathComponent("b.jsonl")
+                try! Data(cl("r", "2026-09-18T00:00:00Z", 9).utf8).write(to: bURL)
+                h.scanNowForTesting()
+                precondition(h.snapshot().totals["Claude"]?.ctx == 9, "旧 Claude 文件不折叠，分叉副本覆盖后应为 9 而非 14")
+
+                let apiURL = cdir.appendingPathComponent("api-calls.jsonl")
+                let apiBody = Data((#"{"ts":"2026-09-18T00:00:00Z","host":"h.test","provider":"P","ctx":11,"out":2}"# + "\n").utf8)
+                try! apiBody.write(to: apiURL)
+                h.scanNowForTesting()
+                precondition(h.snapshot().totals["API · P"]?.ctx == 11)
+                // 仅改 mtime
+                try! fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: t0 + 10)], ofItemAtPath: apiURL.path)
+                h.scanNowForTesting()
+                precondition(h.snapshot().totals["API · P"]?.ctx == 11, "仅 mtime 变化不得归档翻倍")
+                // 等内容原子替换（新 inode）
+                let tmpURL = cdir.appendingPathComponent("api-calls.tmp")
+                try! apiBody.write(to: tmpURL)
+                try! fm.removeItem(at: apiURL)
+                try! fm.moveItem(at: tmpURL, to: apiURL)
+                h.scanNowForTesting()
+                precondition(h.snapshot().totals["API · P"]?.ctx == 11, "等内容原子替换 inode 变化不得归档翻倍")
+
+                // P2-5 Codex 跨午夜前后相同累计快照不计入今日请求
+                let midnight = Fmt.parseISODate("2026-09-19T00:00:00Z")!
+                let codexSnap = #"{"type":"event_msg","timestamp":"2026-09-18T23:59:50Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"output_tokens":5}}}}"# + "\n"
+                    + #"{"type":"event_msg","timestamp":"2026-09-19T00:00:10Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":50,"output_tokens":5}}}}"# + "\n"
+                let cxURL = root.appendingPathComponent("cross.jsonl")
+                try! Data(codexSnap.utf8).write(to: cxURL)
+                let cxToday = ProcessScanner.shared.codexFileUsage(path: cxURL.path, startOfToday: midnight)
+                precondition(cxToday?.requests == 0 && cxToday?.ctx == 0, "跨午夜相同累计快照不应算今日请求")
+            }
+
+            // P1-3 stableOrphans 换 startTime 重置计时，缺失 startTime 跳过；requireStartTime 严格拦缺
+            precondition(!ProcessScanner.matchesTarget(
+                OrphanProc(pid: 99, cmd: "node mcp.js", memMB: 10, service: "s", startTime: nil),
+                live: ProcessScanner.RawProc(pid: 99, ppid: 1, memMB: 10, cmd: "node mcp.js"),
+                liveStartTime: 100, listening: [], requireStartTime: true
+            ))
+            precondition(ProcessScanner.shared.stableOrphans([
+                OrphanProc(pid: 9001, cmd: "node mcp.js", memMB: 10, service: "s", startTime: nil)
+            ], minSeconds: 0).isEmpty)
+            precondition(ProcessScanner.shared.stableOrphans([
+                OrphanProc(pid: 9002, cmd: "node mcp.js", memMB: 10, service: "s", startTime: 500)
+            ], minSeconds: 0).isEmpty)
+            precondition(ProcessScanner.shared.stableOrphans([
+                OrphanProc(pid: 9002, cmd: "node mcp.js", memMB: 10, service: "s", startTime: 501)
+            ], minSeconds: 0).isEmpty, "同 PID+cmd 但 startTime 变化必须重置计时")
+
+            // P1-6 memoryFreeValid=false 不得产生 100% 内存危急信号
+            var badMem = ScanReport()
+            badMem.totalMemoryGB = 24; badMem.freePercentage = 0; badMem.memoryFreeValid = false
+            precondition(!badMem.pressures.contains { $0.kind == .memory })
+
+            // P2-8 JSONExport 对异常巨大时间戳不崩溃并过滤
+            var hugeExport = ScanReport()
+            hugeExport.detectedLLMs = [DetectedLLMRuntime(name: "X", isRunning: true, tier: "Pro", detail: "", fiveHour: QuotaWindow(usedPct: 50, resetsAt: 1e18, capturedAt: baseNow, windowSeconds: 18000))]
+            let hugePayload = JSONExport.payload(report: hugeExport, now: baseNow)
+            let xPlat = (hugePayload["platforms"] as? [[String: Any]])?.first
+            let xFive = xPlat?["five_hour"] as? [String: Any]
+            precondition(xFive?["resets_at"] == nil, "异常巨大 resets_at 必须被过滤")
+
+            // v1.4.1 独立 review 修复回归：原生 proc_pidinfo cwds/ages、Codex 增量读取、codexRemoteStatus 未拉取、本地兜底建议、统计时间窗、脱敏网络快照、自定义静默时段
+            do {
+                let myPid = Int(ProcessInfo.processInfo.processIdentifier)
+                let cwdMap = ProcessScanner.shared.cwds(of: [myPid])
+                let expectedCwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).resolvingSymlinksInPath().path
+                let actualCwd = cwdMap[myPid].map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }
+                precondition(actualCwd == expectedCwd, "原生 proc_pidinfo cwd 不匹配: \(String(describing: actualCwd)) vs \(expectedCwd)")
+                let ageMap = ProcessScanner.shared.ages(of: [myPid])
+                precondition((ageMap[myPid] ?? -1) >= 0, "原生 proc_pidinfo age 应 >= 0")
+
+                let freshScanner = ProcessScanner()
+                precondition(freshScanner.codexRemoteStatus().ageSeconds == nil, "未拉取过的远程 Codex 应返回 ageSeconds == nil")
+
+                let incRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("vibegauge-codex-inc-" + UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: incRoot) }
+                try! FileManager.default.createDirectory(at: incRoot, withIntermediateDirectories: true)
+                let incFile = incRoot.appendingPathComponent("session.jsonl")
+                let midnight = Fmt.parseISODate("2026-09-19T00:00:00Z")!
+                let line1 = #"{"type":"event_msg","timestamp":"2026-09-18T23:59:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":10}}}}"# + "\n"
+                let line2 = #"{"type":"event_msg","timestamp":"2026-09-19T00:01:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150,"output_tokens":20}}}}"# + "\n"
+                let line3 = #"{"type":"event_msg","timestamp":"2026-09-19T00:02:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":220,"output_tokens":35}}}}"# + "\n"
+                try! Data((line1 + line2).utf8).write(to: incFile)
+                let s1 = freshScanner.codexFileUsage(path: incFile.path, startOfToday: midnight)
+                precondition(s1?.ctx == 50 && s1?.out == 10 && s1?.requests == 1, "增量首读结果不对: \(String(describing: s1))")
+                let fh = try! FileHandle(forWritingTo: incFile)
+                try! fh.seekToEnd()
+                fh.write(Data(line3.utf8))
+                try! fh.close()
+                let s2 = freshScanner.codexFileUsage(path: incFile.path, startOfToday: midnight)
+                let fullCheck = ProcessScanner().codexFileUsage(path: incFile.path, startOfToday: midnight)
+                precondition(s2?.ctx == 120 && s2?.out == 25 && s2?.requests == 2, "增量追加结果不对: \(String(describing: s2))")
+                precondition(s2?.ctx == fullCheck?.ctx && s2?.out == fullCheck?.out && s2?.requests == fullCheck?.requests, "增量追加与全量重读口径不一致")
+                // 截断重写应重置
+                try! Data(line2.utf8).write(to: incFile)
+                let s3 = freshScanner.codexFileUsage(path: incFile.path, startOfToday: midnight)
+                precondition(s3?.ctx == 150 && s3?.out == 20 && s3?.requests == 1, "截断重写后应重置状态: \(String(describing: s3))")
+
+                // 本地兜底建议：实报云端平台全吃紧（<=15%）且本地 Ollama 在线
+                let tightCloud = DetectedLLMRuntime(name: "CloudA", isRunning: true, tier: "Pro", detail: "", fiveHour: QuotaWindow(usedPct: 92, resetsAt: baseNow + 3600, capturedAt: baseNow, windowSeconds: 18000))
+                let localOllama = DetectedLLMRuntime(name: "Ollama", isRunning: true, tier: L("本地", "Local"), detail: L("在线", "Online"))
+                let fb = QuotaAdvisor.advise(platforms: [tightCloud, localOllama], now: baseNow)
+                precondition(fb.recommended?.isLocalFallback == true && fb.recommended?.platform == "Ollama", "云端吃紧应推荐在线本地模型")
+
+                // 统计时间窗聚合
+                var histSnap = UsageHistory.Snapshot()
+                let cal = Calendar.current
+                let dToday = UsageHistory.dayKey(timestamp: baseNow)
+                let d5 = UsageHistory.dayKey(timestamp: cal.date(byAdding: .day, value: -5, to: Date(timeIntervalSince1970: baseNow))!.timeIntervalSince1970)
+                let d20 = UsageHistory.dayKey(timestamp: cal.date(byAdding: .day, value: -20, to: Date(timeIntervalSince1970: baseNow))!.timeIntervalSince1970)
+                func makeTotals(_ ctx: Int64, _ out: Int64, _ model: String) -> UsageHistory.Totals {
+                    let m = UsageHistory.ModelTotals(ctx: ctx, cacheRead: ctx / 2, cacheWrite: 0, out: out, think: 0)
+                    return UsageHistory.Totals(ctx: ctx, cacheRead: ctx / 2, cacheWrite: 0, out: out, think: 0, turns: 1, sessions: 1, models: [model: m])
+                }
+                histSnap.days = [
+                    UsageHistory.Day(date: d20, sources: ["Claude": makeTotals(100, 10, "m-old")]),
+                    UsageHistory.Day(date: d5, sources: ["Codex": makeTotals(200, 20, "m-mid")]),
+                    UsageHistory.Day(date: dToday, sources: ["Claude": makeTotals(300, 30, "m-new")])
+                ]
+                histSnap.dailyCost = [d20: 1.0, d5: 2.0, dToday: 3.0]
+                histSnap.aggregate = makeTotals(600, 60, "m-all")
+                histSnap.activeDays = 3
+                histSnap.cost = 6.0
+                let w1 = UsageHistory.windowSummary(snapshot: histSnap, rangeDays: 1, now: baseNow)
+                let w7 = UsageHistory.windowSummary(snapshot: histSnap, rangeDays: 7, now: baseNow)
+                let w30 = UsageHistory.windowSummary(snapshot: histSnap, rangeDays: 30, now: baseNow)
+                let wAll = UsageHistory.windowSummary(snapshot: histSnap, rangeDays: nil, now: baseNow)
+                precondition(w1.aggregate.tokenTotal == 330 && w1.activeDays == 1 && w1.cost == 3.0 && w1.models.first?.model == "m-new")
+                precondition(w7.aggregate.tokenTotal == 550 && w7.activeDays == 2 && w7.cost == 5.0 && w7.models.count == 2)
+                precondition(w30.aggregate.tokenTotal == 660 && w30.activeDays == 3 && w30.cost == 6.0)
+                precondition(wAll.aggregate.tokenTotal == 660 && wAll.activeDays == 3 && wAll.cost == 6.0)
+
+                // 网络脱敏快照
+                var netSnap = NetworkSnapshot()
+                var ex = AIExitStatus(id: "claude", name: "Claude", host: "api.anthropic.com")
+                ex.ip = "203.0.113.42"; ex.loc = "US"; ex.colo = "SJC"; ex.latencyMS = 120; ex.capturedAt = baseNow
+                netSnap.aiExits = [ex]
+                netSnap.local.gateway = "192.168.10.1"
+                netSnap.local.ipv4 = "192.168.10.55"
+                netSnap.local.dnsServers = ["198.18.0.2"]
+                let summaryText = NetworkTabView.sanitizedSummary(snapshot: netSnap, nowTS: baseNow)
+                precondition(!summaryText.contains("203.0.113.42") && !summaryText.contains("192.168.10.1") && !summaryText.contains("192.168.10.55") && summaryText.contains("203.0.x.x") && summaryText.contains("192.168.x.x"))
+
+                precondition(AppDelegate.isQuietHour(hour: 1, start: 1, end: 9))
+                precondition(!AppDelegate.isQuietHour(hour: 9, start: 1, end: 9))
+                precondition(AppDelegate.isQuietHour(hour: 22, start: 22, end: 6))
+                precondition(AppDelegate.isQuietHour(hour: 5, start: 22, end: 6))
+                precondition(AppDelegate.isQuietHour(hour: 12, start: 9, end: 17))
+                precondition(!AppDelegate.isQuietHour(hour: 18, start: 9, end: 17))
+
+                // 品牌识别（官方 Logo 与配色）
+                precondition(VGBrand.detect(from: "Claude") == .claude)
+                precondition(VGBrand.detect(from: "anthropic/claude-opus-5.5") == .claude)
+                precondition(VGBrand.detect(from: "kiro/claude-opus-5.5") == .claude)
+                precondition(VGBrand.detect(from: "Codex") == .openai)
+                precondition(VGBrand.detect(from: "gpt-6-astra") == .openai)
+                precondition(VGBrand.detect(from: "Gemini") == .gemini)
+                precondition(VGBrand.detect(from: "gemini-3.8-flash") == .gemini)
+                precondition(VGBrand.detect(from: "Antigravity") == .antigravity)
+                precondition(VGBrand.detect(from: "Grok") == .grok)
+                precondition(VGBrand.detect(from: "火山方舟 Coding") == .volcano)
+                precondition(VGBrand.detect(from: "DeepSeek") == .deepseek)
+                precondition(VGBrand.detect(from: "kimi-k2.7-code") == .kimi)
+                precondition(VGBrand.detect(from: "glm-5.3") == .glm)
+                precondition(VGBrand.detect(from: "OpenRouter") == .openrouter)
+                precondition(VGBrand.detect(from: "qwen/qwen3.8-27b:free") == .qwen)
+                precondition(VGBrand.detect(from: "minimax-m3") == .minimax)
+                precondition(VGBrand.detect(from: "Ollama") == .ollama)
+                precondition(VGBrand.detect(from: "LM Studio") == .lmStudio)
+                precondition(VGBrand.detect(from: "MLX") == .localModel)
+                precondition(VGBrand.detect(from: "llama.cpp") == .localModel)
+
+                // 全 17 个正版官方 SVG Path 解析与边界回归测试
+                let officialPaths = VGBrand.allOfficialSVGPathsForTest
+                precondition(officialPaths.count == 27, "官方 SVG 路径总数应为 27（17 品牌，含 volcengine 双色/单色）: \(officialPaths.count)")
+                for (name, d) in officialPaths {
+                    let p = VGSVGPath.parse(d)
+                    precondition(!p.isEmpty, "SVG 路径为空: \(name)")
+                    let box = p.boundingRect
+                    precondition(!box.isNull && !box.isInfinite, "SVG 边界无效: \(name)")
+                    precondition(box.width > 1.0 && box.height > 1.0, "SVG 尺寸异常小: \(name) \(box)")
+                    precondition(box.minX >= -1.0 && box.minY >= -1.0 && box.maxX <= 25.0 && box.maxY <= 25.0,
+                                 "SVG 边界越出 viewBox(0..24): \(name) \(box)")
+                }
+                // 压缩弧标志位与连续小数边界用例（110、000、100）
+                do {
+                    let a1 = VGSVGPath.parse("M0 0a1.923 1.923 0 110 3.846")
+                    let pt1 = a1.currentPoint ?? .zero
+                    precondition(abs(pt1.x - 0.0) < 0.01 && abs(pt1.y - 3.846) < 0.01, "压缩弧 110 终点异常: \(pt1)")
+                    let a2 = VGSVGPath.parse("M0 0a.502.502 0 000 .975")
+                    let pt2 = a2.currentPoint ?? .zero
+                    precondition(abs(pt2.x - 0.0) < 0.01 && abs(pt2.y - 0.975) < 0.01, "压缩弧 000 + 连续小数终点异常: \(pt2)")
+                    let a3 = VGSVGPath.parse("M0 0a1.273 1.273 0 100 2.547")
+                    let pt3 = a3.currentPoint ?? .zero
+                    precondition(abs(pt3.x - 0.0) < 0.01 && abs(pt3.y - 2.547) < 0.01, "压缩弧 100 终点异常: \(pt3)")
+                }
+
+                // PriceTable 前缀与点横线等价匹配
+                let pt = ProcessScanner.PriceTable(json: [
+                    "_currency": "USD",
+                    "claude-opus-5-5": ["in": 5.0, "cache_read": 0.5, "cache_write": 6.25, "out": 25.0]
+                ])
+                precondition(pt.cost(model: "anthropic/claude-opus-5.5", ctx: 1_000_000, cacheRead: 0, cacheWrite: 0, out: 0) == 5.0, "路由前缀 + 点横线版本应命中")
+                precondition(pt.cost(model: "kiro/claude-opus-5.5", ctx: 1_000_000, cacheRead: 0, cacheWrite: 0, out: 0) == 5.0)
+
+                // OrcaReader 解析、毫秒/秒归一化与重复掩码去重
+                let readingsJSON: [String: Any] = [
+                    "series": [
+                        "local|antigravity|6a01aaaa|gemini-5h": ["windowMinutes": 300, "points": [[Int(baseNow - 60), 12, Int(baseNow + 3600)]]],
+                        "local|antigravity|6a01aaaa|gemini-weekly": ["windowMinutes": 10080, "points": [[Int(baseNow - 60), 5, Int(baseNow + 86400)]]],
+                        "local|antigravity|f209bbbb|gemini-5h": ["windowMinutes": 300, "points": [[Int(baseNow - 300), 20, Int(baseNow + 3600)]]],
+                        "local|antigravity|4f7acccc|gemini-weekly": ["windowMinutes": 10080, "points": [[Int(baseNow - 120), 0, Int(baseNow + 86400)]]],
+                        "local|antigravity|471bdddd|gemini-5h": ["windowMinutes": 300, "points": [[Int(baseNow - 120), 2, Int(baseNow + 3600)]]],
+                        "local|codex|default|weekly": ["windowMinutes": 10080, "points": [[Int(baseNow - 90), 73, Int(baseNow + 86400)]]]
+                    ]
+                ]
+                let parsedReadings = OrcaReader.parseReadingsFile(readingsJSON)
+                let orcaJSON: [String: Any] = [
+                    "ok": true,
+                    "result": [
+                        "antigravity": [
+                            "activeAccountId": "f209bbbb",
+                            "accounts": [
+                                ["id": "6a01aaaa", "email": "alpha@example.com", "authMethod": "consumer"],
+                                ["id": "f209bbbb", "email": "alpha@example.com", "authMethod": "consumer"],
+                                ["id": "4f7acccc", "email": "beta@example.com", "authMethod": "consumer"],
+                                ["id": "471bdddd", "email": "gamma@example.com", "authMethod": "consumer"]
+                            ]
+                        ],
+                        "rateLimits": [
+                            "antigravity": [
+                                "updatedAt": Int((baseNow - 10) * 1000),
+                                "buckets": [
+                                    ["id": "gemini-5h", "usedPercent": 31, "windowMinutes": 300, "resetsAt": Int((baseNow + 7200) * 1000)],
+                                    ["id": "gemini-weekly", "usedPercent": 10, "windowMinutes": 10080, "resetsAt": Int((baseNow + 400000) * 1000)]
+                                ],
+                                "usageMetadata": ["account": ["id": "f209bbbb"]]
+                            ],
+                            "codex": [
+                                "planType": "prolite",
+                                "updatedAt": Int((baseNow - 20) * 1000),
+                                "weekly": ["usedPercent": 73, "windowMinutes": 10080, "resetsAt": Int((baseNow + 400000) * 1000)]
+                            ]
+                        ]
+                    ]
+                ]
+                let orcaSnap = OrcaReader.parseAccountListJSON(orcaJSON, readings: parsedReadings, fetchedAt: baseNow)
+                precondition(orcaSnap.antigravityAccounts.count == 4, "应解析全部 4 个 Orca AGY 账号")
+                precondition(orcaSnap.antigravityAccounts.first?.id == "f209bbbb" && orcaSnap.antigravityAccounts.first?.isActive == true, "活跃账号应置顶")
+                precondition(orcaSnap.antigravityAccounts.first?.fiveHour?.usedPct == 31, "活跃账号应优先采用最新 CLI bucket 读数")
+                precondition(orcaSnap.antigravityAccounts.first?.sevenDay?.usedPct == 10, "毫秒时间戳应正确归一化")
+                let maskedSet = Set(orcaSnap.antigravityAccounts.map(\.maskedLabel))
+                precondition(maskedSet.count == 4 && !maskedSet.contains(where: { $0.contains("alpha@") }), "掩码账号应去重且绝不泄露原始邮箱: \(maskedSet)")
+                precondition(orcaSnap.codex?.planType == "prolite" && orcaSnap.codex?.weekly?.usedPct == 73)
+                // CLI 不可用时仅从 readings 恢复：4 个 UUID 必须严格只产生 4 个账号（防 Swift Optional 置 nil 去重失效）
+                let fallbackSnap = OrcaReader.parseAccountListJSON(nil, readings: parsedReadings, fetchedAt: baseNow)
+                precondition(fallbackSnap.antigravityAccounts.count == 4, "仅 readings 回退不应产生重复账号: \(fallbackSnap.antigravityAccounts.count)")
+
+                // Codex 跨套餐隔离：本机 prolite vs 远程 team（即使远程时间戳更新）
+                var localCodex = ProcessScanner.CodexParse()
+                localCodex.buckets["codex"] = ProcessScanner.CodexBucket(
+                    id: "codex", name: "",
+                    fiveHour: nil,
+                    weekly: QuotaWindow(usedPct: 73, resetsAt: baseNow + 86400, capturedAt: baseNow - 600, windowSeconds: 7 * 86400),
+                    plan: "prolite", captured: baseNow - 600
+                )
+                var remoteTeam = ProcessScanner.CodexParse()
+                remoteTeam.buckets["codex"] = ProcessScanner.CodexBucket(
+                    id: "codex", name: "",
+                    fiveHour: nil,
+                    weekly: QuotaWindow(usedPct: 12, resetsAt: baseNow + 86400, capturedAt: baseNow - 10, windowSeconds: 7 * 86400),
+                    plan: "team", captured: baseNow - 10
+                )
+                let isolated = ProcessScanner.mergeCodex(local: localCodex, localFallbackPlan: "prolite", orca: nil, remote: remoteTeam, remoteEnabled: true, remoteOK: true, now: baseNow)
+                precondition(isolated.plan == "prolite" && isolated.primary?.weekly?.usedPct == 73, "远程 Team 绝不能覆盖本机 Pro Lite")
+                precondition(isolated.remoteMismatch && isolated.remotePlan == "team" && isolated.remotePrimary?.weekly?.usedPct == 12)
+                // 同套餐仍按最新时间合并
+                var remoteSame = remoteTeam
+                remoteSame.buckets["codex"]?.plan = "prolite"
+                let mergedSame = ProcessScanner.mergeCodex(local: localCodex, localFallbackPlan: "prolite", orca: nil, remote: remoteSame, remoteEnabled: true, remoteOK: true, now: baseNow)
+                precondition(!mergedSame.remoteMismatch && mergedSame.primary?.weekly?.usedPct == 12)
+
+                // Claude 多配置目录发现（~/.claude + ~/.config/claude-mac）
+                let multiHome = FileManager.default.temporaryDirectory.appendingPathComponent("vg-multi-home-\(UUID().uuidString)")
+                defer { try? FileManager.default.removeItem(at: multiHome) }
+                try! FileManager.default.createDirectory(at: multiHome.appendingPathComponent(".claude/projects"), withIntermediateDirectories: true)
+                try! FileManager.default.createDirectory(at: multiHome.appendingPathComponent(".config/claude-mac/projects"), withIntermediateDirectories: true)
+                let discovered = ProcessScanner.claudeConfigDirs(home: multiHome.path, env: [:])
+                precondition(discovered.count == 2 && discovered[0].hasSuffix(".config/claude-mac") && discovered[1].hasSuffix(".claude"), "多配置目录发现异常: \(discovered)")
+                precondition(ProcessScanner.claudeContextWindow(for: "claude-opus-5-6") == 1_000_000)
+                precondition(ProcessScanner.claudeContextWindow(for: "claude-haiku-4-5") == 200_000)
+
+                // todayCombinedSummary 跨 CLI 聚合不重复计 Claude
+                var comboReport = ScanReport()
+                comboReport.tokens.todayTurns = 10
+                comboReport.tokens.todayContext = 1_000
+                comboReport.tokens.todayCacheRead = 800
+                comboReport.cliUsage = [
+                    CLIUsage(name: "Claude Code", requests: 10, ctx: 1_000, cacheRead: 800, out: 100, think: 0, turns: 10),
+                    CLIUsage(name: "Codex", requests: 20, ctx: 3_000, cacheRead: 2_800, out: 200, think: 50, turns: 20)
+                ]
+                let cs = comboReport.todayCombinedSummary
+                precondition(cs.calls == 30 && cs.ctx == 4_000 && cs.cacheRead == 3_600 && abs(cs.cacheHitRate - 90.0) < 0.01, "todayCombinedSummary 聚合异常: \(cs)")
+
+                // UsageHistory.windowSummary 按来源同步切换时间窗
+                var srcHist = histSnap
+                srcHist.dailyCostBySource = [d20: ["Claude": 1.0], d5: ["Codex": 2.0], dToday: ["Claude": 3.0]]
+                srcHist.totals = ["Claude": makeTotals(400, 40, "m-c"), "Codex": makeTotals(200, 20, "m-x")]
+                let sw1 = UsageHistory.windowSummary(snapshot: srcHist, rangeDays: 1, now: baseNow)
+                precondition(sw1.totalsBySource["Claude"]?.tokenTotal == 330 && sw1.totalsBySource["Codex"] == nil && sw1.costBySource["Claude"] == 3.0)
+                let sw7 = UsageHistory.windowSummary(snapshot: srcHist, rangeDays: 7, now: baseNow)
+                precondition(sw7.totalsBySource["Claude"]?.tokenTotal == 330 && sw7.totalsBySource["Codex"]?.tokenTotal == 220 && sw7.costBySource["Codex"] == 2.0)
+            }
+        }
     }
 }

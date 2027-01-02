@@ -15,13 +15,16 @@ Claude Code / Antigravity CLI (agy) 每次刷新状态栏，都会把官方下�
 """
 import fcntl
 import json
+import math
 import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 MARK = "vibegauge-statusline.py"
@@ -60,14 +63,43 @@ def private_dir() -> str:
     return d
 
 
-def trusted(path: str) -> bool:
-    """文件及其目录属于当前用户且别人不可写，才信任里面的内容"""
+def _open_lock(name: str):
+    path = os.path.join(private_dir(), name)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    os.fchmod(fd, 0o600)
+    return os.fdopen(fd, "a+")
+
+
+def _read_trusted_json(path: str, default):
+    """用 O_NOFOLLOW 打开并在同一 fd 上 fstat 校验，消除软链接/TOCTOU 风险。"""
     try:
-        for p in (path, os.path.dirname(path)):
-            st = os.stat(p)
-            if st.st_uid != os.getuid() or st.st_mode & 0o022:
-                return False
-        return True
+        dir_st = os.stat(os.path.dirname(path))
+        if dir_st.st_uid != os.getuid() or dir_st.st_mode & 0o022:
+            return default
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return default
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            return default
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def trusted(path: str) -> bool:
+    """文件（非软链）及其目录属于当前用户且别人不可写，才信任里面的内容"""
+    try:
+        st = os.lstat(path)
+        dst = os.stat(os.path.dirname(path))
+        return (stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and not (st.st_mode & 0o022)
+                and dst.st_uid == os.getuid() and not (dst.st_mode & 0o022))
     except OSError:
         return False
 
@@ -84,16 +116,19 @@ def read_json(path: str, default):
         return default
 
 
-def write_json(path: str, obj, mode: int = 0o600, indent=None) -> None:
+def write_json(path: str, obj, mode: int = 0o600, indent=None, follow_symlinks: bool = False) -> None:
     """先写临时文件再原子替换：状态栏每秒可能跑好几次，不能让读的一方读到半个文件。
-    写到软链接指向的真实文件：不少人用 dotfiles 仓库管 settings.json，替换掉软链接本身会断了他们的链接。"""
-    path = os.path.realpath(path)
+    仅 settings.json 允许跟随软链接（dotfiles 仓库管理）；内部文件一律拒绝跟随软链接防覆写目标。"""
+    if follow_symlinks:
+        path = os.path.realpath(path)
+    elif os.path.islink(path):
+        raise OSError("refusing to overwrite symlink: " + path)
     d = os.path.dirname(path)
     os.makedirs(d, mode=0o700, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".vg-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=indent)
+            json.dump(obj, f, ensure_ascii=False, indent=indent, allow_nan=False)
             if indent:
                 f.write("\n")
         os.chmod(tmp, mode)
@@ -125,7 +160,7 @@ def capture(tool: str, data, now: float) -> None:
     mid = str(model.get("id") if isinstance(model, dict) else model or "").lower()
     default_pool = "3p" if any(k in mid for k in ("claude", "gpt", "3p")) else "gemini"
     # 多个 agy 会话同时刷新：读-合并-写整段加锁，不然后写的会把先写的那个池覆盖掉
-    with open(os.path.join(private_dir(), ".agy-quota.lock"), "a") as lock:
+    with _open_lock(".agy-quota.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         merge_agy(q, default_pool, now)
 
@@ -140,14 +175,14 @@ def save_claude_session(data: dict, now: float) -> None:
     if not isinstance(sid, str) or not sid or not isinstance(cw, dict):
         return
     def num(v):
-        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
     model, ws = data.get("model"), data.get("workspace")
     row = {"used_pct": num(cw.get("used_percentage")), "window": num(cw.get("context_window_size")),
            "model": (model.get("id") or model.get("display_name")) if isinstance(model, dict) else (model if isinstance(model, str) else None),
            "cwd": ws.get("current_dir") if isinstance(ws, dict) else data.get("cwd"),
            "transcript": data.get("transcript_path") if isinstance(data.get("transcript_path"), str) else None, "at": now}
     # 多个会话同时刷新：读-合并-写整段加锁
-    with open(os.path.join(private_dir(), ".claude-sessions.lock"), "a") as lock:
+    with _open_lock(".claude-sessions.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cache = read_json(sessions_path(), {})
         sessions = cache.get("sessions") if isinstance(cache.get("sessions"), dict) else {}
@@ -211,7 +246,8 @@ def run(tool: str) -> None:
     except Exception:
         pass                                   # 状态栏绝不能因为截额度失败而挂掉
     sp = state_path(tool)
-    orig = read_json(sp, {}).get("original") if trusted(sp) else None
+    saved = _read_trusted_json(sp, {})
+    orig = saved.get("original") if isinstance(saved, dict) else None
     # 防套娃：命令里直接写着自己，或经包装脚本绕回来（环境变量还在）
     if orig and MARK not in orig and not os.environ.get(REENTRY):
         sys.stdout.buffer.write(run_original(orig, raw))
@@ -240,20 +276,23 @@ def run_original(cmd: str, raw: bytes, timeout: float = 10) -> bytes:
 
 # ---------------------------------------------------------------- 接管 / 还原
 
-def load_settings(path: str) -> dict:
-    """配置文件不存在 → 空；存在但不是合法 JSON → 报错退出，绝不覆盖用户手写的内容"""
-    if not os.path.exists(path):
+def parse_settings(raw) -> dict:
+    """从同一份 raw 解析配置，避免二次读取导致备份与写入对象不一致。"""
+    if raw is None:
         return {}
-    with open(path, encoding="utf-8") as f:
-        obj = json.load(f)
+    obj = json.loads(raw.decode("utf-8"))
     if not isinstance(obj, dict):
         raise ValueError("settings is not a JSON object")
     return obj
 
 
+def load_settings(path: str) -> dict:
+    return parse_settings(read_bytes(path))
+
+
 def save_settings(path: str, obj: dict) -> None:
-    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o644
-    write_json(path, obj, mode=mode, indent=2)
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o600
+    write_json(path, obj, mode=mode, indent=2, follow_symlinks=True)
 
 
 def read_bytes(path: str):
@@ -264,19 +303,58 @@ def read_bytes(path: str):
         return None
 
 
+def _write_backup_atomic(bpath: str, raw: bytes) -> None:
+    """原子写 0600 备份（不跟随软链接，写入失败不破坏已有备份）。"""
+    tmp_path = "%s.tmp-%d-%d" % (bpath, os.getpid(), threading.get_ident())
+    if os.path.lexists(tmp_path):
+        os.unlink(tmp_path)
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        os.replace(tmp_path, bpath)
+    except Exception:
+        try:
+            if os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def edit_settings(path: str, change):
-    """读 → 改 → 写回前再读一遍：期间 CLI 或编辑器改过这个文件，就基于新内容重来，不拿旧快照覆盖别人的修改。
-    change(settings, raw) 返回 (新 settings 或 None=不用写, 结果)。"""
-    for _ in range(5):
-        raw = read_bytes(path)
-        new, result = change(load_settings(path), raw)
-        if new is None:
+    """在专用 flock 下读同一份 raw → 改 → 写前比对 → 先持久化恢复资料(before) → 再提交 settings → 最后清理(after)。"""
+    lock_name = ".settings-%s.lock" % os.path.basename(os.path.dirname(path))
+    with _open_lock(lock_name) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for _ in range(5):
+            raw = read_bytes(path)
+            settings = parse_settings(raw)
+            out = change(settings, raw)
+            if len(out) == 4:
+                new, result, before, after = out
+            elif len(out) == 3:
+                new, result, after = out
+                before = None
+            else:
+                new, result = out
+                before = None
+                after = None
+            if new is None:
+                return result
+            if read_bytes(path) != raw:
+                continue
+            rollback = before() if before is not None else None
+            try:
+                save_settings(path, new)
+            except Exception:
+                if rollback is not None:
+                    rollback()
+                raise
+            if after is not None:
+                after()
             return result
-        if read_bytes(path) != raw:
-            continue
-        save_settings(path, new)
-        return result
-    raise OSError("settings.json keeps changing, try again")
+        raise OSError("settings.json keeps changing, try again")
 
 
 def statusline_of(settings: dict):
@@ -286,57 +364,74 @@ def statusline_of(settings: dict):
 
 def install(tool: str) -> str:
     path = settings_path(tool)
-
     bpath = path + ".vibegauge-backup"
 
     def change(settings, raw):
         sl = statusline_of(settings)
         if sl and MARK in str(sl.get("command", "")):
-            # 已连接：顺手把旧版本留下的 0644 备份收紧
             if os.path.isfile(bpath) and not os.path.islink(bpath):
                 os.chmod(bpath, 0o600)
-            return None, "already"
-        if raw is not None:
-            # settings.json 里可能有 env 凭据：备份一律 0600。先删旧文件再以 0600 新建 ——
-            # 不跟随软链接，也没有「先写内容后改权限」的窗口
-            if os.path.lexists(bpath):
-                os.unlink(bpath)
-            fd = os.open(bpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
-        private_dir()
-        write_json(state_path(tool), {"original": sl.get("command") if sl else None, "original_statusLine": sl})
+            return None, "already", None, None
+
+        def prepare_recovery():
+            spath = state_path(tool)
+            prev_state = read_bytes(spath)
+            if raw is not None:
+                _write_backup_atomic(bpath, raw)
+            private_dir()
+            write_json(spath, {"original": sl.get("command") if sl else None, "original_statusLine": sl})
+            if not isinstance(read_json(spath, None), dict):
+                raise OSError("failed to verify statusline state file")
+
+            def rollback():
+                try:
+                    if prev_state is None:
+                        if os.path.lexists(spath):
+                            os.unlink(spath)
+                    else:
+                        fd = os.open(spath + ".rb", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                        with os.fdopen(fd, "wb") as f:
+                            f.write(prev_state)
+                        os.replace(spath + ".rb", spath)
+                except OSError:
+                    pass
+
+            return rollback
+
         new = dict(sl or {})
         new.update({"type": "command", "command": "/usr/bin/python3 %s %s" % (shlex.quote(script_path()), tool)})
-        return dict(settings, statusLine=new), "installed"
+        return dict(settings, statusLine=new), "installed", prepare_recovery, None
 
     return edit_settings(path, change)
 
 
 def uninstall(tool: str) -> str:
     path = settings_path(tool)
-    saved = read_json(state_path(tool), None)
-    if not isinstance(saved, dict):
-        # 状态记录丢了：从接管时的备份里找原来的 statusLine，别当成「原来没有」直接删
-        backup = read_json(path + ".vibegauge-backup", {})
-        bsl = statusline_of(backup) if isinstance(backup, dict) else None
-        saved = {"original_statusLine": bsl if bsl and MARK not in str(bsl.get("command", "")) else None}
 
     def change(settings, raw):
         sl = statusline_of(settings)
         if not (sl and MARK in str(sl.get("command", ""))):
-            return None, "not-installed"       # 用户已经手动改掉了，不动他的配置
+            return None, "not-installed", None, None
+        saved = read_json(state_path(tool), None)
+        if not isinstance(saved, dict):
+            # 状态记录丢了：从接管时的备份里找原来的 statusLine，别当成「原来没有」直接删
+            backup = read_json(path + ".vibegauge-backup", {})
+            bsl = statusline_of(backup) if isinstance(backup, dict) else None
+            saved = {"original_statusLine": bsl if bsl and MARK not in str(bsl.get("command", "")) else None}
         new = dict(settings)
         if saved.get("original_statusLine"):
             new["statusLine"] = saved["original_statusLine"]
         else:
             new.pop("statusLine", None)
-        return new, "uninstalled"
 
-    result = edit_settings(path, change)
-    if os.path.exists(state_path(tool)):
-        os.remove(state_path(tool))
-    return result
+        def cleanup_state():
+            spath = state_path(tool)
+            if os.path.lexists(spath):
+                os.unlink(spath)
+
+        return new, "uninstalled", None, cleanup_state
+
+    return edit_settings(path, change)
 
 
 # ---------------------------------------------------------------- 待处理会话（Claude Code Hook）
@@ -387,20 +482,18 @@ def install_hooks(tool: str) -> str:
     def change(settings, raw):
         missing = [ev for ev in HOOK_EVENTS if ev not in _events_with_our_hook(settings)]   # 逐事件补齐，缺哪个补哪个
         if not missing:
-            return None, "already"
-        if raw is not None and not hooks_installed(settings):   # 同状态栏：备份 0600，不跟随软链接；只备份装之前的原样
-            if os.path.lexists(bpath):
-                os.unlink(bpath)
-            fd = os.open(bpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(raw)
+            return None, "already", None
+        def prepare_backup():
+            if raw is not None and not hooks_installed(settings):   # 先原子写好 0600 备份，再修改 settings
+                _write_backup_atomic(bpath, raw)
+            return None
         private_dir()
         hooks = dict(settings.get("hooks")) if isinstance(settings.get("hooks"), dict) else {}
         for ev in missing:
             groups = list(hooks.get(ev)) if isinstance(hooks.get(ev), list) else []
             groups.append({"hooks": [{"type": "command", "command": hook_command(tool), "timeout": 5}]})
             hooks[ev] = groups
-        return dict(settings, hooks=hooks), "installed"
+        return dict(settings, hooks=hooks), "installed", prepare_backup, None
     return edit_settings(path, change)
 
 
@@ -435,7 +528,7 @@ def uninstall_hooks(tool: str) -> str:
 
 
 def _num(v):
-    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else None
 
 
 def record_hook(data, now: float) -> None:
@@ -457,7 +550,7 @@ def record_hook(data, now: float) -> None:
     path = waiting_path()
     creates = ev == "PermissionRequest" or input_note or (ev == "Notification" and ntype == "permission_prompt")
     # 存在性检查也在锁里做：锁外先读会和正在写的通知撞车，丢掉这次清除
-    with open(os.path.join(private_dir(), ".claude-waiting.lock"), "a") as lock:
+    with _open_lock(".claude-waiting.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not creates and not os.path.exists(path):
             return
@@ -637,11 +730,22 @@ def selftest() -> None:
         assert _num(waiting()["w2"]["input"]) and not waiting()["w2"]["calls"]
         hook({"session_id": "w2", "hook_event_name": "UserPromptSubmit", "prompt": "私密"})
         assert "w2" not in waiting()
-        # 锁：并发的 PermissionRequest / 清除事件不丢更新
+        # 锁：并发的 PermissionRequest / 清除事件不丢更新（合并 cloud/selftest-barrier b94a56f）。
+        # 12 个子进程已经起来、卡在读 stdin；用 barrier 让 12 条线程在同一时刻各自 communicate()，
+        # 逼真正的并发写入 sessions 文件去抢那把 flock，而不是像顺序 for 循环退化成串行。
         procs = [subprocess.Popen([sys.executable, script_path(), HOOK_FLAG, "claude"], stdin=subprocess.PIPE, env=dict(os.environ, HOME=tmp))
                  for _ in range(12)]
-        for i, pr in enumerate(procs):
-            pr.communicate(json.dumps({"session_id": "c", "hook_event_name": "PermissionRequest", "tool_use_id": "P%d" % i}).encode())
+        barrier = threading.Barrier(len(procs))
+
+        def send(i: int, pr: "subprocess.Popen") -> None:
+            payload = json.dumps({"session_id": "c", "hook_event_name": "PermissionRequest", "tool_use_id": "P%d" % i}).encode()
+            barrier.wait()
+            pr.communicate(payload)
+        senders = [threading.Thread(target=send, args=(i, pr)) for i, pr in enumerate(procs)]
+        for t in senders:
+            t.start()
+        for t in senders:
+            t.join()
         assert len(waiting()["c"]["calls"]) == 12
         hook({"session_id": "c", "hook_event_name": "Stop"})
         hook("not a dict")                                   # 坏输入也零输出、不报错
@@ -702,7 +806,7 @@ def selftest() -> None:
         assert uninstall("claude") == "uninstalled" and os.path.islink(cpath) and load_settings(real)["statusLine"] == orig
 
         # 5. 同时连接 Claude 和 agy：各自的原命令记录互不覆盖，分别还原
-        write_json(cpath, {"statusLine": orig}, mode=0o644, indent=2)
+        write_json(cpath, {"statusLine": orig}, mode=0o644, indent=2, follow_symlinks=True)
         write_json(apath, {"statusLine": {"type": "command", "command": "agy-hud"}}, mode=0o644, indent=2)
         assert install("claude") == "installed" and install("agy") == "installed"
         assert uninstall("claude") == "uninstalled" and load_settings(real)["statusLine"] == orig
@@ -747,6 +851,74 @@ def selftest() -> None:
         os.chmod(state_path("claude"), 0o666)
         assert "CHAINED" not in subprocess.run([sys.executable, script_path(), "claude"], input="{}", capture_output=True,
                                                text=True, env=env, timeout=20).stdout, "别人可写的状态文件不该被执行"
+
+        # 9. NaN / Infinity 拒绝；非 settings.json 写入拒绝对软链接跟随；含空格 HOME 兼容
+        assert _num(float("nan")) is None and _num(float("inf")) is None and _num(float("-inf")) is None
+        assert _num(1.5) == 1.5 and _num(True) is None
+        sym_target = os.path.join(tmp, "sym-target.json")
+        sym_link = os.path.join(tmp, "sym-link.json")
+        write_json(sym_target, {"ok": 1})
+        os.symlink(sym_target, sym_link)
+        try:
+            write_json(sym_link, {"ok": 2})
+            raise AssertionError("非 settings.json 不应跟随软链接写入")
+        except OSError:
+            pass
+        assert read_json(sym_target, {}) == {"ok": 1}
+        try:
+            write_json(os.path.join(tmp, "bad-nan.json"), {"x": float("nan")})
+            raise AssertionError("write_json 应拒绝 NaN")
+        except ValueError:
+            pass
+        space_home = os.path.join(tmp, "Home With Spaces")
+        os.makedirs(os.path.join(space_home, ".claude"), exist_ok=True)
+        os.environ["HOME"] = space_home
+        sc_path = settings_path("claude")
+        write_json(sc_path, {"statusLine": {"type": "command", "command": "echo OK"}}, mode=0o644)
+        assert install("claude") == "installed"
+        cmd = load_settings(sc_path)["statusLine"]["command"]
+        assert space_home in cmd and MARK in cmd
+        assert uninstall("claude") == "uninstalled"
+        os.environ["HOME"] = tmp
+
+        # 10. P0-1 回归：恢复资料（备份或状态文件）写入失败时，绝不提前改写 settings.json；重试仍能成功
+        orig_cfg = {"statusLine": {"type": "command", "command": "keep-my-hud"}}
+        p10_dir = os.path.join(tmp, "p10-home")
+        os.makedirs(os.path.join(p10_dir, ".claude"), exist_ok=True)
+        os.environ["HOME"] = p10_dir
+        p10_settings = settings_path("claude")
+        write_json(p10_settings, orig_cfg, mode=0o644, indent=2)
+        orig_bytes = read_bytes(p10_settings)
+        orig_backup_fn = _write_backup_atomic
+        orig_write_json = write_json
+        try:
+            globals()["_write_backup_atomic"] = lambda bp, r: (_ for _ in ()).throw(OSError("simulated backup failure"))
+            try:
+                install("claude")
+                raise AssertionError("备份失败必须中止安装")
+            except OSError:
+                pass
+            assert read_bytes(p10_settings) == orig_bytes, "备份失败时 settings.json 不得被修改"
+        finally:
+            globals()["_write_backup_atomic"] = orig_backup_fn
+        def fail_state_write(p, obj, *a, **kw):
+            if p == state_path("claude"):
+                raise OSError("simulated state failure")
+            return orig_write_json(p, obj, *a, **kw)
+        try:
+            globals()["write_json"] = fail_state_write
+            try:
+                install("claude")
+                raise AssertionError("状态文件写入失败必须中止安装")
+            except OSError:
+                pass
+            assert read_bytes(p10_settings) == orig_bytes, "状态文件失败时 settings.json 不得被修改"
+        finally:
+            globals()["write_json"] = orig_write_json
+        assert install("claude") == "installed"
+        assert uninstall("claude") == "uninstalled" and load_settings(p10_settings) == orig_cfg
+        os.environ["HOME"] = tmp
+
         print("statusline selftest OK")
     finally:
         if real_home is not None:

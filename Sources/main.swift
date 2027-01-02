@@ -26,6 +26,23 @@ if CommandLine.arguments.contains("--selftest") {
     print(L("离线自测全部通过", "All offline self-tests passed"))
     exit(0)
 }
+if CommandLine.arguments.contains("--memory-check") {
+    let tracker = AIMemoryTracker()
+    let swapGB = ProcessScanner.shared.readSwapUsageGB()
+    let result = tracker.sample(procs: ProcessScanner.shared.readProcs(), swapGB: swapGB)
+    let swapText = (result.swapGB).map { String(format: " swapGiB=%.2f", $0) } ?? ""
+    print("native pressure=\(result.pressure.rawValue)\(swapText) roots=\(result.sessions.count) duplicates=\(result.mcpDuplicates.count)")
+    let kinds = Set(result.sessions.map(\.kind)).sorted()
+    for kind in kinds {
+        let roots = result.sessions.filter { $0.kind == kind }
+        let rows = roots.flatMap(\.processes)
+        print("\(kind) roots=\(roots.count) processes=\(rows.count) footprintMiB=\(Int(rows.compactMap(\.physicalFootprintMB).reduce(0,+))) rssMiB=\(Int(rows.map(\.rssMB).reduce(0,+)))")
+    }
+    exit(result.pressure == .unknown ? 1 : 0)
+}
+if CommandLine.arguments.contains("--json") {
+    exit(JSONExport.run())
+}
 if CommandLine.arguments.contains("--diagnose") {
     exit(Diagnostics.run())
 }

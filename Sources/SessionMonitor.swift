@@ -85,22 +85,27 @@ extension ProcessScanner {
         }
     }
 
-    /// 从上次读到的位置接着读；文件变小，或已读部分的末尾对不上（原样长度 / 变长重写）= 被重写，从头来
+    /// 从上次读到的位置接着读；未改动直接返回（零 open）；文件变小或末尾对不上 = 被重写，从头来
     static func refreshCodexCtx(path: String, from old: CodexCtxState) -> CodexCtxState {
         var st = old
         let attrs = (try? FileManager.default.attributesOfItem(atPath: path)) ?? [:]
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
         let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
         let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        if size == st.size && mtime == st.mtime && st.inode != 0 && inode == st.inode {
+            return st
+        }
         // 换了文件（inode 变）、变小、同尺寸却被改过（只追加不会这样）：都当重写，从头读
         if size < st.size || (st.inode != 0 && inode != st.inode) || (size == st.size && st.mtime != 0 && mtime != st.mtime) { st = CodexCtxState() }
-        else if st.offset > 0, let fh = FileHandle(forReadingAtPath: path) {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return old }
+        defer { try? fh.close() }
+        if st.offset > 0 {
             let n = UInt64(st.tail.count)
             try? fh.seek(toOffset: st.offset - n)
             if (try? fh.read(upToCount: Int(n))) != st.tail { st = CodexCtxState() }
-            try? fh.close()
         }
-        if size > st.offset, let fh = FileHandle(forReadingAtPath: path) {
+        var readSucceeded = (size == st.offset)
+        if size > st.offset {
             var s2 = st
             if let end = try? LineReader.read(fh, from: st.offset, to: size, { line, _ in consumeCodexContextLine(line, into: &s2) }) {
                 s2.offset = end
@@ -108,18 +113,32 @@ extension ProcessScanner {
                 try? fh.seek(toOffset: end - n)
                 s2.tail = (try? fh.read(upToCount: Int(n))) ?? Data()
                 st = s2
+                readSucceeded = true
             }
-            try? fh.close()
         }
-        st.size = size
-        st.inode = inode
-        st.mtime = mtime
+        if readSucceeded {
+            st.size = size
+            st.inode = inode
+            st.mtime = mtime
+        }
         return st
+    }
+
+    /// Claude 模型默认上下文窗口（供未接状态栏桥接的活跃 `.jsonl` 回退计算水位）。
+    static func claudeContextWindow(for model: String) -> Int {
+        let m = model.lowercased()
+        if m.contains("1m") || m.contains("opus-4-6") || m.contains("opus-4-7") || m.contains("opus-4-8")
+            || m.contains("opus-5") || m.contains("sonnet-4-6") || m.contains("sonnet-5") || m.contains("fable-5") {
+            return 1_000_000
+        }
+        return 200_000
     }
 
     func scanSessions(now: TimeInterval = Date().timeIntervalSince1970) -> [SessionContext] {
         var out: [SessionContext] = []
         let startOfToday = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: now)).timeIntervalSince1970
+        var coveredSessionIDs = Set<String>()
+        var coveredTranscripts = Set<String>()
 
         // Claude：状态栏桥接按 session_id 存的水位；压缩记录来自今日用量那趟读到的 compact_boundary
         let rows = (readJSON("\(home)/.config/vibegauge/claude-sessions.json")?["sessions"] as? [String: Any]) ?? [:]
@@ -127,10 +146,38 @@ extension ProcessScanner {
             guard let r = v as? [String: Any], let at = (r["at"] as? NSNumber)?.doubleValue, now - at < Self.sessionActiveWindow else { continue }
             var s = SessionContext(id: sid, tool: "Claude", cwd: r["cwd"] as? String ?? "", model: r["model"] as? String ?? "",
                                    usedPct: (r["used_pct"] as? NSNumber)?.doubleValue, window: (r["window"] as? NSNumber)?.intValue, updatedAt: at)
+            let tp = r["transcript"] as? String
             // 压缩记录按状态栏给的 transcript_path 精确对上；老数据没有这个字段才按文件名猜
-            let state = (r["transcript"] as? String).flatMap { fileStates[$0] } ?? fileStates.first { $0.key.hasSuffix("/\(sid).jsonl") }?.value
+            let state = tp.flatMap { fileStates[$0] } ?? fileStates.first { $0.key.hasSuffix("/\(sid).jsonl") }?.value
             s.compactions = state?.compactions.values
                 .filter { $0.at >= startOfToday }.sorted { $0.at < $1.at } ?? []
+            coveredSessionIDs.insert(sid)
+            if let tp { coveredTranscripts.insert(tp) }
+            out.append(s)
+        }
+
+        // Claude 回退：覆盖未写 claude-sessions.json 的活跃配置目录（如 ~/.config/claude-mac/projects）
+        for (path, st) in fileStates where now - st.mtime < Self.sessionActiveWindow {
+            guard !coveredTranscripts.contains(path) else { continue }
+            let sid = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            guard !coveredSessionIDs.contains(sid),
+                  let latestTurn = st.turns.values.max(by: { $0.timestamp < $1.timestamp }) else { continue }
+            let comps = st.compactions.values.filter { $0.at >= startOfToday }.sorted { $0.at < $1.at }
+            let compactedAfterLatest = comps.last.map { $0.at > latestTurn.timestamp } ?? false
+            let winSize = Self.claudeContextWindow(for: latestTurn.model)
+            let pct: Double? = compactedAfterLatest ? nil : min(100.0, Double(latestTurn.contextTokens) / Double(winSize) * 100.0)
+            var s = SessionContext(
+                id: sid,
+                tool: "Claude",
+                cwd: sessionCwd(of: path) ?? "",
+                model: latestTurn.model,
+                usedPct: pct,
+                window: winSize,
+                updatedAt: max(latestTurn.timestamp, st.mtime)
+            )
+            s.compactions = comps
+            coveredSessionIDs.insert(sid)
+            coveredTranscripts.insert(path)
             out.append(s)
         }
 

@@ -57,6 +57,7 @@ public extension ScanReport {
         for l in detectedLLMs {
             addQuota(l.fiveHour, l.name, "5h")
             addQuota(l.sevenDay, l.name, L("周", "weekly"), keyPool: "周")
+            addQuota(l.monthly, l.name, L("月", "monthly"), keyPool: "月")
             let sec = l.secondaryPoolName.isEmpty ? L("副池", "Secondary") : (l.secondaryPoolName == "三方" ? L("三方", "3P") : l.secondaryPoolName)
             let secKey = l.secondaryPoolName.isEmpty ? "副池" : l.secondaryPoolName
             addQuota(l.secondaryFiveHour, l.name, "\(sec) 5h", keyPool: "\(secKey) 5h")
@@ -66,9 +67,10 @@ public extension ScanReport {
         for p in api.providers {
             addQuota(p.fiveHour, p.displayName, "5h", keyID: p.id)
             addQuota(p.sevenDay, p.displayName, L("周", "weekly"), keyPool: "周", keyID: p.id)
+            addQuota(p.monthly, p.displayName, L("月", "monthly"), keyPool: "月", keyID: p.id)
         }
 
-        if totalMemoryGB > 0 {
+        if totalMemoryGB > 0 && memoryFreeValid {
             out.append(PressureSignal(key: "mem", short: L("内存", "Memory"), pct: max(0, 100 - freePercentage),
                                       detail: String(format: L("已用 %.1f / %.1f GB · swap %.2f GB", "%.1f / %.1f GB used · swap %.2f GB"),
                                                      usedMemoryGB, totalMemoryGB, swapUsedGB), kind: .memory))

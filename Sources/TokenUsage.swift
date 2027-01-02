@@ -6,14 +6,17 @@ extension ProcessScanner {
         if let c = fileCwdCache[path] { return c.isEmpty ? nil : c }
         guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? fh.close() }
-        let head = String(decoding: (try? fh.read(upToCount: 16384)) ?? Data(), as: UTF8.self)
+        // Codex 首行 session_meta 常含长系统提示词（可能 >16 KB），先读 256 KB
+        let head = String(decoding: (try? fh.read(upToCount: 262_144)) ?? Data(), as: UTF8.self)
         var found = ""
-        for line in head.split(separator: "\n").prefix(12) {
-            guard let data = line.data(using: .utf8),
+        for line in head.split(separator: "\n").prefix(20) {
+            guard line.contains("\"cwd\""),
+                  let data = line.data(using: .utf8),
                   let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
             if let c = j["cwd"] as? String, !c.isEmpty { found = c; break }
             if let p = j["payload"] as? [String: Any], let c = p["cwd"] as? String, !c.isEmpty { found = c; break }
         }
+        if fileCwdCache.count >= 256 { fileCwdCache.removeAll(keepingCapacity: true) }
         fileCwdCache[path] = found
         return found.isEmpty ? nil : found
     }
@@ -111,9 +114,11 @@ extension ProcessScanner {
     public func scanTokens() -> TokenStats {
         lock.lock(); defer { lock.unlock() }
         let now = Date().timeIntervalSince1970
-        let projectsDir = "\(home)/.claude/projects"
         let fm = FileManager.default
-        guard let en = fm.enumerator(atPath: projectsDir) else {
+        let projectRoots = Self.claudeConfigDirs(home: home, env: env)
+            .map { "\($0)/projects" }
+            .filter { fm.fileExists(atPath: $0) }
+        guard !projectRoots.isEmpty else {
             // 没装 Claude Code：Claude 这边没东西，但只用 Codex 的人照样要看到按项目归因
             fileStates = [:]
             var s = TokenStats()
@@ -125,25 +130,28 @@ extension ProcessScanner {
 
         let horizon = now - 24.0 * 3600.0
         var seen = Set<String>()
-        var byId: [String: InteractionRecord] = [:]   // 跨文件再去重（--fork-session 会把历史复制进新文件）
+        var byId: [String: InteractionRecord] = [:]   // 跨文件及跨配置目录再去重（--fork-session 会把历史复制进新文件）
         var anomalyById: [String: (ts: TimeInterval, final: Bool, kind: RequestAnomalies.Kind)] = [:]   // 同理按 uuid 去重
         var idPath: [String: String] = [:]            // 这轮最终算在哪个文件上 → 用来归因到项目目录
-        while let el = en.nextObject() as? String {
-            guard el.hasSuffix(".jsonl") else { continue }
-            let path = "\(projectsDir)/\(el)"
-            guard let attrs = try? fm.attributesOfItem(atPath: path),
-                  let mod = attrs[.modificationDate] as? Date else { continue }
-            let mtime = mod.timeIntervalSince1970
-            guard mtime > horizon else { continue }
-            let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-            seen.insert(path)
-            let st = refreshFileState(path: path, mtime: mtime, size: size)
-            for (id, rec) in st.turns {
-                if let old = byId[id], old.timestamp >= rec.timestamp { continue }
-                byId[id] = rec
-                idPath[id] = path
+        for projectsDir in projectRoots {
+            guard let en = fm.enumerator(atPath: projectsDir) else { continue }
+            while let el = en.nextObject() as? String {
+                guard el.hasSuffix(".jsonl") else { continue }
+                let path = "\(projectsDir)/\(el)"
+                guard seen.insert(path).inserted,
+                      let attrs = try? fm.attributesOfItem(atPath: path),
+                      let mod = attrs[.modificationDate] as? Date else { continue }
+                let mtime = mod.timeIntervalSince1970
+                guard mtime > horizon else { continue }
+                let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+                let st = refreshFileState(path: path, mtime: mtime, size: size)
+                for (id, rec) in st.turns {
+                    if let old = byId[id], old.timestamp >= rec.timestamp { continue }
+                    byId[id] = rec
+                    idPath[id] = path
+                }
+                for (id, a) in st.anomalies { anomalyById[id] = a }
             }
-            for (id, a) in st.anomalies { anomalyById[id] = a }
         }
         fileStates = fileStates.filter { seen.contains($0.key) }
         let all = byId.values
@@ -214,38 +222,107 @@ extension ProcessScanner {
             u.think += one.think
             u.requests += one.requests
         }
-        codexUsageCache = codexUsageCache.filter { seen.contains($0.key) }
+        codexUsageStates = codexUsageStates.filter { seen.contains($0.key) || $0.value.day == startOfToday }
+        if codexUsageStates.count > 256 {
+            let todaySeen = codexUsageStates.filter { seen.contains($0.key) }
+            if todaySeen.count <= 256 {
+                codexUsageStates = todaySeen
+            } else {
+                codexUsageStates = Dictionary(uniqueKeysWithValues: Array(todaySeen.sorted { $0.key < $1.key }.prefix(256)))
+            }
+        }
+        codexBaseline = codexBaseline.filter { seen.contains($0.key) || $0.value.day == startOfToday }
+        if codexBaseline.count > 256 {
+            let todaySeen = codexBaseline.filter { seen.contains($0.key) }
+            if todaySeen.count <= 256 {
+                codexBaseline = todaySeen
+            } else {
+                codexBaseline = Dictionary(uniqueKeysWithValues: Array(todaySeen.sorted { $0.key < $1.key }.prefix(256)))
+            }
+        }
         if !u.hasTokens { u.note = L("今日无调用", "No calls today") }
         return u
     }
 
     /// 单个 Codex 会话文件的累计用量（`total_token_usage` 是该会话累计 → 取最后一条非空的）。
-    /// 按 CLI 汇总与按项目归因共用这一份，口径不会分叉。
-    /// 今天的量：total_token_usage 是**会话累计**，跨零点继续的会话要减掉零点前最后一条累计（见 codexPreMidnight）。
-    /// 请求数只数今天的 token_count 事件。
+    /// 按 `mtime + size + inode + 头部 256B 指纹` 做增量追加读取，仅在截断、重写、跨日或 inode 变更时全量重读，
+    /// 并且仅在 `LineReader.read` 成功后才提交状态。
     func codexFileUsage(path: String, mtime: TimeInterval? = nil,
-                                startOfToday: TimeInterval = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970) -> CLIUsage? {
-        let mt = mtime ?? ((try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date)?.timeIntervalSince1970
-        guard let mt = mt else { return nil }
-        if let c = codexUsageCache[path], c.mtime == mt, c.day == startOfToday { return c.usage }
-        var acc = CLIUsage(name: "Codex")
-        let text = readTail(path, maxBytes: 256 * 1024)
-        let events = text.components(separatedBy: "\n").compactMap(Self.codexTokenEvent)
-        if let last = events.last {
-            let base = codexPreMidnight(path: path, startOfToday: startOfToday)
-            acc.ctx = max(0, last.usage.ctx - base.ctx)               // input 已含 cached
-            acc.cacheRead = max(0, last.usage.cacheRead - base.cacheRead)
-            acc.out = max(0, last.usage.out - base.out)
-            acc.think = max(0, last.usage.think - base.think)
+                        startOfToday: TimeInterval = Calendar.current.startOfDay(for: Date()).timeIntervalSince1970) -> CLIUsage? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let mod = attrs[.modificationDate] as? Date else { return nil }
+        let mt = mtime ?? mod.timeIntervalSince1970
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+
+        func buildUsage(_ st: CodexUsageFileState) -> CLIUsage {
+            var acc = CLIUsage(name: "Codex")
+            if let last = st.last {
+                acc.ctx = max(0, last.usage.ctx - st.base.ctx)
+                acc.cacheRead = max(0, last.usage.cacheRead - st.base.cacheRead)
+                acc.out = max(0, last.usage.out - st.base.out)
+                acc.think = max(0, last.usage.think - st.base.think)
+            }
+            acc.requests = st.requests
+            return acc
         }
-        // 同一份累计快照会被重复写入（额度刷新时）：累计值变了才算一次请求
-        var prev: (Int64, Int64)? = nil
-        acc.requests = events.filter { e in
-            defer { prev = (e.usage.ctx, e.usage.out) }
-            return e.ts >= startOfToday && prev.map { $0 != (e.usage.ctx, e.usage.out) } ?? true
-        }.count
-        codexUsageCache[path] = (mt, startOfToday, acc)
-        return acc
+
+        if let existing = codexUsageStates[path],
+           existing.day == startOfToday,
+           existing.mtime == mt,
+           existing.size == size,
+           existing.inode == inode {
+            return buildUsage(existing)
+        }
+
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        let head = (try? fh.read(upToCount: Int(min(size, 256)))) ?? Data()
+
+        let canAppend: Bool
+        var st: CodexUsageFileState
+        if let existing = codexUsageStates[path],
+           existing.day == startOfToday,
+           existing.inode == inode,
+           existing.offset > 0,
+           size >= existing.offset,
+           existing.head == head {
+            canAppend = true
+            st = existing
+        } else {
+            canAppend = false
+            st = CodexUsageFileState(day: startOfToday)
+        }
+
+        let startOffset: UInt64 = canAppend ? st.offset : 0
+        let marker = Data("\"token_count\"".utf8)
+        let nullInfo = Data("\"info\":null".utf8)
+        do {
+            let endOffset = try LineReader.read(fh, from: startOffset, to: size) { line, _ in
+                guard line.range(of: marker) != nil, line.range(of: nullInfo) == nil,
+                      let e = Self.codexTokenEvent(String(decoding: line, as: UTF8.self)) else { return }
+                if e.ts < startOfToday {
+                    st.base = e.usage
+                    st.prevSnap = (e.usage.ctx, e.usage.out)
+                } else {
+                    let snap = (e.usage.ctx, e.usage.out)
+                    if st.prevSnap.map({ $0 != snap }) ?? true { st.requests += 1 }
+                    st.prevSnap = snap
+                }
+                st.last = e
+            }
+            st.offset = endOffset
+            st.mtime = mt
+            st.size = size
+            st.inode = inode
+            st.head = head
+            st.day = startOfToday
+            codexUsageStates[path] = st
+            codexBaseline[path] = (startOfToday, st.base)
+            return buildUsage(st)
+        } catch {
+            return nil
+        }
     }
 
     /// 一行 token_count 事件 → (时刻, 会话累计)；不是这种行就 nil
@@ -262,31 +339,19 @@ extension ProcessScanner {
         return (Fmt.parseISODate(json["timestamp"] as? String ?? "") ?? 0, u)
     }
 
-    /// 零点前最后一条会话累计（跨零点继续的会话，今天的量要减掉它）。每个文件每天只找一次：
-    /// 会话今天才开始（第一行就在零点后）→ 0，不扫；否则分块扫整个文件，不整个读进内存。
+    /// 零点前最后一条会话累计（跨零点继续的会话，今天的量要减掉它）。用 `LineReader` 分块读取，避免 UTF-8 跨块损坏。
     func codexPreMidnight(path: String, startOfToday: TimeInterval) -> CLIUsage {
         if let b = codexBaseline[path], b.day == startOfToday { return b.usage }
         var base = CLIUsage(name: "Codex")
         guard let fh = FileHandle(forReadingAtPath: path) else { return base }
         defer { try? fh.close() }
-        let head = String(decoding: (try? fh.read(upToCount: 4096)) ?? Data(), as: UTF8.self)
-        let firstTS = head.split(separator: "\n").first.flatMap { line -> TimeInterval? in
-            guard let d = String(line).data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return nil }
-            return Fmt.parseISODate(j["timestamp"] as? String ?? "")
-        }
-        // 首行（session_meta 常带整段指令，可能远超 4KB）读不出时间 → 不敢假设是今天开始的，老老实实扫一遍
-        if firstTS.map({ $0 < startOfToday }) ?? true {
-            try? fh.seek(toOffset: 0)
-            var carry = ""
-            scan: while let chunk = try? fh.read(upToCount: 1 << 20), !chunk.isEmpty {
-                let lines = (carry + String(decoding: chunk, as: UTF8.self)).components(separatedBy: "\n")
-                carry = lines.last ?? ""
-                for l in lines.dropLast() {
-                    guard let e = Self.codexTokenEvent(l) else { continue }
-                    if e.ts >= startOfToday { break scan }     // 事件按时间追加：过了零点就不用再往下读
-                    base = e.usage
-                }
-            }
+        let size = (try? fh.seekToEnd()) ?? 0
+        let marker = Data("\"token_count\"".utf8)
+        _ = try? LineReader.read(fh, from: 0, to: size) { line, _ in
+            guard line.range(of: marker) != nil,
+                  let e = Self.codexTokenEvent(String(decoding: line, as: UTF8.self)),
+                  e.ts < startOfToday else { return }
+            base = e.usage
         }
         codexBaseline[path] = (startOfToday, base)
         return base
@@ -310,17 +375,28 @@ extension ProcessScanner {
             u.note = L("本地无 token 统计", "No local token stats")
             return u
         }
+        var seen = Set<String>()
         for d in dirs {
             guard let subs = try? fm.contentsOfDirectory(atPath: "\(root)/\(d)") else { continue }
             for sub in subs {
                 let path = "\(root)/\(d)/\(sub)/signals.json"
                 guard let attrs = try? fm.attributesOfItem(atPath: path),
                       let mod = attrs[.modificationDate] as? Date,
-                      mod.timeIntervalSince1970 >= startOfToday,
-                      let j = readJSON(path) else { continue }
-                u.turns += (j["turnCount"] as? NSNumber)?.intValue ?? 0
+                      mod.timeIntervalSince1970 >= startOfToday else { continue }
+                let mtime = mod.timeIntervalSince1970
+                seen.insert(path)
+                if let c = grokTurnCache[path], c.mtime == mtime, c.day == startOfToday {
+                    u.turns += c.turns
+                    continue
+                }
+                guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                      let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                let turns = (j["turnCount"] as? NSNumber)?.intValue ?? 0
+                grokTurnCache[path] = (mtime, startOfToday, turns)
+                u.turns += turns
             }
         }
+        grokTurnCache = grokTurnCache.filter { seen.contains($0.key) || $0.value.day == startOfToday }
         u.note = u.turns > 0 ? L("本地无 token 统计，仅轮次", "No local token stats; turns only") : L("今日无调用", "No calls today")
         return u
     }

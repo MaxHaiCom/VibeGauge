@@ -60,10 +60,28 @@ extension ProcessScanner {
         }
 
         func row(for model: String) -> Row? {
-            let m = model.lowercased()
-            if let exact = rows[m] { return exact }
-            // 最长前缀命中："glm-4.7" 能覆盖 "glm-4.7-flash"；取最长的那条，避免被短名抢走
-            return rows.filter { m.hasPrefix($0.key) }.max { $0.key.count < $1.key.count }?.value
+            let raw = model.lowercased().trimmingCharacters(in: .whitespaces)
+            var candidates: [String] = [raw]
+            // 剥离常见路由前缀（anthropic/、openai/、google/、models/、kiro/）
+            for prefix in ["anthropic/", "openai/", "google/", "models/", "kiro/"] where raw.hasPrefix(prefix) {
+                let stripped = String(raw.dropFirst(prefix.count))
+                if !stripped.isEmpty { candidates.append(stripped) }
+            }
+            // 点/横线版本号等价（claude-opus-5.5 ↔ claude-opus-5-5）
+            var expanded: [String] = []
+            for c in candidates {
+                expanded.append(c)
+                if c.contains(".") { expanded.append(c.replacingOccurrences(of: ".", with: "-")) }
+            }
+            for c in expanded {
+                if let exact = rows[c] { return exact }
+            }
+            for c in expanded {
+                if let hit = rows.filter({ c.hasPrefix($0.key) }).max(by: { $0.key.count < $1.key.count })?.value {
+                    return hit
+                }
+            }
+            return nil
         }
 
         /// ctx 是「全部输入」（新鲜 + 缓存读 + 缓存写），算价时要先把缓存部分扣出来
@@ -163,11 +181,16 @@ extension ProcessScanner {
             if let s, now < s + seconds { start = s; end = s + seconds }
             else { start = now; end = nil }                      // 上个窗口已过、还没新请求：窗口没开始
         case "monday":
-            // 按日历算本地周一零点，不加固定秒数（跨夏令时那周不是 7×86400 秒）
+            // 按 ISO 周历算本地周一零点，不加固定秒数（跨夏令时那周不是 7×86400 秒）
+            cal.firstWeekday = 2
+            cal.minimumDaysInFirstWeek = 4
             var comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: Date(timeIntervalSince1970: now))
             comps.weekday = 2
             if var s = cal.date(from: comps) {
-                if s.timeIntervalSince1970 > now, let prev = cal.date(byAdding: .weekOfYear, value: -1, to: s) { s = prev }
+                while s.timeIntervalSince1970 > now, let prev = cal.date(byAdding: .weekOfYear, value: -1, to: s) { s = prev }
+                if let e = cal.date(byAdding: .weekOfYear, value: 1, to: s), e.timeIntervalSince1970 <= now {
+                    s = e
+                }
                 start = s.timeIntervalSince1970
                 end = cal.date(byAdding: .weekOfYear, value: 1, to: s)?.timeIntervalSince1970
             }
@@ -266,10 +289,13 @@ extension ProcessScanner {
                        parsed: (j["parsed"] as? Bool) ?? true)
     }
 
-    /// api-calls.jsonl 也是 append-only：同样的 offset 增量 + 指纹识别重写；
-    /// 保留 31 天（Coding Plan 有"月"窗口要算；一条记录几十字节，18000 次/月也就一两 MB）
+    /// api-calls.jsonl 也是 append-only：使用 `LineReader` 分块读取避免整文件读入 RAM；
+    /// 保留 31 天（Coding Plan 有"月"窗口要算），非今日记录剥离 `rl` 字典省内存。
     func ingestAPICalls() {
         let path = ProxyManager.shared.callsPath
+        let now = Date().timeIntervalSince1970
+        let horizon = now - 31 * 86400
+        let startOfToday = Calendar.current.startOfDay(for: Date(timeIntervalSince1970: now)).timeIntervalSince1970
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let mod = attrs[.modificationDate] as? Date else {
             apiCalls = []
@@ -278,28 +304,36 @@ extension ProcessScanner {
         }
         let mtime = mod.timeIntervalSince1970
         let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        if apiFile.mtime == mtime && apiFile.size == size { return }
-        guard let fh = FileHandle(forReadingAtPath: path) else { return }
-        defer { try? fh.close() }
-        let head = (try? fh.read(upToCount: 256)) ?? Data()
-        if size < apiFile.size || head != apiFile.head {
-            apiFile = FileParseState()
-            apiCalls = []
-        }
-        apiFile.head = head
-        do { try fh.seek(toOffset: apiFile.parsedOffset) } catch { return }
-        let data = fh.readDataToEndOfFile()
-        if let lastNL = data.lastIndex(of: 0x0A) {
-            let chunk = data[data.startIndex...lastNL]
-            for line in String(decoding: chunk, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: true) {
-                if let c = parseAPICallLine(line) { apiCalls.append(c) }
+        if apiFile.mtime != mtime || apiFile.size != size {
+            if let fh = FileHandle(forReadingAtPath: path) {
+                defer { try? fh.close() }
+                let head = (try? fh.read(upToCount: 256)) ?? Data()
+                if size < apiFile.size || head != apiFile.head {
+                    apiFile = FileParseState()
+                    apiCalls = []
+                }
+                var appended: [APICall] = []
+                if let end = try? LineReader.read(fh, from: apiFile.parsedOffset, to: size, { line, _ in
+                    if let c = parseAPICallLine(String(decoding: line, as: UTF8.self)[...]) { appended.append(c) }
+                }) {
+                    apiFile.head = head
+                    apiFile.parsedOffset = end
+                    apiCalls.append(contentsOf: appended)
+                    apiFile.mtime = mtime
+                    apiFile.size = size
+                }
             }
-            apiFile.parsedOffset += UInt64(chunk.count)
         }
-        apiFile.mtime = mtime
-        apiFile.size = size
-        let horizon = Date().timeIntervalSince1970 - 31 * 86400
-        if let first = apiCalls.first, first.ts < horizon { apiCalls.removeAll { $0.ts < horizon } }
+        // 即使文件未变，也按时间窗裁剪并剥离旧记录的 rl 字典
+        apiCalls.removeAll { $0.ts < horizon }
+        let rlCutoff = min(startOfToday, now - 3600)
+        for i in apiCalls.indices where apiCalls[i].ts < rlCutoff && !apiCalls[i].rl.isEmpty {
+            let c = apiCalls[i]
+            apiCalls[i] = APICall(ts: c.ts, host: c.host, provider: c.provider, model: c.model, ctx: c.ctx,
+                                  cacheRead: c.cacheRead, cacheWrite: c.cacheWrite, out: c.out, think: c.think,
+                                  status: c.status, ms: c.ms, key: c.key, rl: [:],
+                                  complete: c.complete, sent: c.sent, parsed: c.parsed)
+        }
     }
 
     // MARK: 限流响应头 → 额度（代理被动记下来的，不为查额度多发一个请求）
@@ -322,10 +356,11 @@ extension ProcessScanner {
             let kind = parts.remove(at: idx)
             let family = parts.joined(separator: "-")
             var f = fams[family] ?? (nil, nil, nil)
+            let trimmed = value.trimmingCharacters(in: .whitespaces)
             switch kind {
-            case "limit": f.limit = Double(value)
-            case "remaining": f.remaining = Double(value)
-            default: f.reset = value
+            case "limit": f.limit = Double(trimmed)
+            case "remaining": f.remaining = Double(trimmed)
+            default: f.reset = trimmed
             }
             fams[family] = f
         }
@@ -344,6 +379,9 @@ extension ProcessScanner {
         return best
     }
 
+    private static let resetDurationRegex = try? NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)(ms|h|m|s)"#)
+    private static let baseURLLineRegex = try? NSRegularExpression(pattern: #"([A-Z0-9_]*(?:BASE_URL|API_BASE|BASE_URI))\s*=\s*["']?([^"'\s\\]+)"#)
+
     /// reset 字段三种写法：epoch 秒 / epoch 毫秒 / 相对时长（"6m0s"、"30s"、"1500ms"）/ ISO8601
     static func parseResetValue(_ raw: String, now: TimeInterval) -> TimeInterval? {
         let v = raw.trimmingCharacters(in: .whitespaces)
@@ -354,7 +392,7 @@ extension ProcessScanner {
             return now + n                                   // 纯数字的相对秒数
         }
         // "6m0s" / "1h2m3s" / "500ms"
-        guard let re = try? NSRegularExpression(pattern: #"(\d+(?:\.\d+)?)(ms|h|m|s)"#) else { return nil }
+        guard let re = resetDurationRegex else { return nil }
         let ns = v as NSString
         let ms = re.matches(in: v, range: NSRange(location: 0, length: ns.length))
         guard !ms.isEmpty else { return nil }
@@ -379,7 +417,7 @@ extension ProcessScanner {
         let line = raw.trimmingCharacters(in: .whitespaces)
         guard !line.hasPrefix("#") else { return nil }
         // URL 取到第一个引号/空白/反斜杠为止：zsh 里这些行常以续行符 \ 结尾
-        guard let re = try? NSRegularExpression(pattern: #"([A-Z0-9_]*(?:BASE_URL|API_BASE|BASE_URI))\s*=\s*["']?([^"'\s\\]+)"#) else { return nil }
+        guard let re = baseURLLineRegex else { return nil }
         let ns = line as NSString
         guard let m = re.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return nil }
         let name = ns.substring(with: m.range(at: 1))
@@ -399,7 +437,9 @@ extension ProcessScanner {
     /// 扫 shell 配置。只读用户自己的 rc 文件，60s 节流。
     public func scanProxyCoverage() -> ProxyCoverage {
         let now = Date().timeIntervalSince1970
-        if let c = coverageCache, now - c.at < 60 { return c.cov }
+        lock.lock()
+        if let c = coverageCache, now - c.at < 60 { lock.unlock(); return c.cov }
+        lock.unlock()
         let prefix = ProxyManager.shared.prefix
         var cov = ProxyCoverage()
         for f in [".zshrc", ".zshenv", ".bashrc", ".bash_profile", ".profile"] {
@@ -410,7 +450,9 @@ extension ProcessScanner {
                 cov.entries.append(ProxyCoverage.Entry(name: e.name, host: e.host, file: f, line: i + 1, proxied: e.proxied))
             }
         }
+        lock.lock()
         coverageCache = (now, cov)
+        lock.unlock()
         return cov
     }
 
@@ -437,7 +479,7 @@ extension ProcessScanner {
         "\(host)|\(provider)#" + (key.isEmpty ? "-" : key)
     }
 
-    public func scanAPI() -> ProxyStatus {
+    public func scanAPI(includeCoverage: Bool = true) -> ProxyStatus {
         lock.lock(); defer { lock.unlock() }
         let pm = ProxyManager.shared
         var st = ProxyStatus()
@@ -503,18 +545,21 @@ extension ProcessScanner {
             byKey[id, default: [:]][fp] = k
         }
 
-        // 限流头：只认该卡最近一条带头的调用（旧的没参考价值；限流按 key 算，别串到别的账户）
-        var lastRL: [String: (t: TimeInterval, rl: [String: String])] = [:]
+        // 限流头：只认该卡最近一条带头的调用（跨午夜 1h 内即使今日 0 调用也保留有效限流头）
+        var lastRL: [String: (call: APICall, t: TimeInterval, rl: [String: String])] = [:]
         for c in apiCalls where !c.rl.isEmpty {
             let id = card(c)
-            if c.ts > (lastRL[id]?.t ?? 0) { lastRL[id] = (c.ts, c.rl) }
+            if c.ts > (lastRL[id]?.t ?? 0) { lastRL[id] = (c, c.ts, c.rl) }
         }
-        for (host, v) in lastRL {
+        for (id, v) in lastRL {
             guard now - v.t < 3600,                              // 一小时前的余量早就变了
                   // 「6m 后重置」是相对那次响应说的，基准必须是记录时间，按扫描时间算重置点会一直往后推
                   let q = Self.parseRateLimitHeaders(v.rl, now: v.t) else { continue }
-            byHost[host]?.headerWindow = QuotaWindow(usedPct: q.usedPct, resetsAt: q.resetsAt, capturedAt: v.t)
-            byHost[host]?.headerLabel = q.label
+            if byHost[id] == nil {
+                byHost[id] = newCard(id, host: v.call.host, provider: v.call.provider, key: v.call.key)
+            }
+            byHost[id]?.headerWindow = QuotaWindow(usedPct: q.usedPct, resetsAt: q.resetsAt, capturedAt: v.t)
+            byHost[id]?.headerLabel = q.label
         }
 
         for (host, ms) in latency {
@@ -644,13 +689,20 @@ extension ProcessScanner {
                 byHost[id] = p
             }
         }
-        st.coverage = scanProxyCoverage()
+        if includeCoverage {
+            st.coverage = scanProxyCoverage()
+        } else if let c = coverageCache {
+            st.coverage = c.cov
+        }
         st.hasPriceTable = !prices.isEmpty
         st.priceAsOf = prices.asOf
+        loadSamples()
+        Self.archiveFinals(&qsamples, now: now)
         st.providers = byHost.values.sorted { $0.lastTS > $1.lastTS }.map { p in
             var p = p       // API 上游的额度也记采样，火山这种估算窗口同样能给"当前节奏"
             if p.fiveHour != nil { sampleAndFill(&p.fiveHour!, key: "api|\(p.id)|5h", now: now) }
             if p.sevenDay != nil { sampleAndFill(&p.sevenDay!, key: "api|\(p.id)|w", now: now) }
+            if p.monthly != nil { sampleAndFill(&p.monthly!, key: "api|\(p.id)|m", now: now) }
             return p
         }
         saveSamplesIfDue(now)

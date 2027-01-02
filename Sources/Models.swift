@@ -9,6 +9,16 @@ public struct OrphanProc: Identifiable {
     public let cmd: String
     public let memMB: Double
     public let service: String
+    /// 进程启动时刻（`ri_proc_start_abstime`），发信号前复核以杜绝同命令 PID 复用误杀
+    public let startTime: UInt64?
+
+    public init(pid: Int, cmd: String, memMB: Double, service: String, startTime: UInt64? = nil) {
+        self.pid = pid
+        self.cmd = cmd
+        self.memMB = memMB
+        self.service = service
+        self.startTime = startTime
+    }
 }
 
 /// 被规则放过的进程 + 放过的原因（面板上要能说清"为什么没动它"）
@@ -143,6 +153,33 @@ public struct PlatformDetail {
     public var extraPools: [(String, QuotaWindow)] = []   // 主卡没显示的桶（如 Codex Spark）
 }
 
+/// 多账号平台（如 Antigravity / Orca）的单个账号额度快照。
+public struct AccountQuota: Identifiable, Equatable {
+    public let id: String
+    public let label: String
+    public let maskedLabel: String
+    public let isActive: Bool
+    public let authMethod: String
+    public var fiveHour: QuotaWindow?
+    public var sevenDay: QuotaWindow?
+    public var secondaryFiveHour: QuotaWindow?
+    public var secondarySevenDay: QuotaWindow?
+    public var source: String = "Orca"
+
+    public var hasQuota: Bool { fiveHour != nil || sevenDay != nil || secondaryFiveHour != nil || secondarySevenDay != nil }
+
+    public func primaryPct(now: TimeInterval = Date().timeIntervalSince1970) -> Int? {
+        (sevenDay ?? fiveHour ?? secondarySevenDay ?? secondaryFiveHour)?.effectivePct(now: now)
+    }
+
+    public func headroomPct(now: TimeInterval = Date().timeIntervalSince1970) -> Int? {
+        let reported = [fiveHour, sevenDay].compactMap { $0 }.filter { $0.trust(now: now) == .reported }
+        let pool = reported.isEmpty ? [fiveHour, sevenDay].compactMap { $0 }.filter { $0.trust(now: now) != .awaiting } : reported
+        guard !pool.isEmpty else { return nil }
+        return pool.map { max(0, 100 - $0.effectivePct(now: now)) }.min()
+    }
+}
+
 public struct DetectedLLMRuntime: Identifiable {
     /// 身份默认就是名字；API 卡片用卡片 ID（同名的两个账户不能撞）
     public var cardID: String = ""
@@ -170,6 +207,9 @@ public struct DetectedLLMRuntime: Identifiable {
     public var quotaNote: String = ""
     /// 一个套餐带多个模型各自额度（如 OpenCode Zen）：卡内只显示用得最紧的 3 个，其余折叠
     public var subQuotas: [SubQuota] = []
+    /// 多账号平台（如 Orca 管理的多个 Antigravity 账号）
+    public var accounts: [AccountQuota] = []
+    public var activeAccountLabel: String = ""
 
     public var platformDetail: PlatformDetail = PlatformDetail()
 
@@ -291,8 +331,10 @@ public struct DiskItem: Identifiable {
 }
 
 public struct ScanReport {
+    var aiMemory = AIMemorySnapshot.empty
     // 内存与虚拟内存
     public var freePercentage: Int = 0
+    public var memoryFreeValid: Bool = true
     public var totalMemoryGB: Double = 0.0
     public var usedMemoryGB: Double = 0.0
     public var swapUsedGB: Double = 0.0
@@ -318,6 +360,7 @@ public struct ScanReport {
     // 磁盘占用（会话日志治理）
     public var disk: [DiskItem] = []
     public var diskTotalAIGB: Double = 0.0
+    public var diskScanned: Bool = true
     public var purgeableMB: Double { disk.filter { $0.purgeable }.reduce(0) { $0 + $1.oldMB } }
 
     // 各 CLI 今日自己的用量
@@ -337,4 +380,61 @@ public struct ScanReport {
     public var allOrphanPids: [Int] = []
     public var totalOrphanCount: Int = 0
     public var totalOrphanMemMB: Double = 0.0
+
+    // 主线程只读展示的外部状态快照（避免 SwiftUI body 里做磁盘 / Keychain / PATH 探测）
+    public var claudeInstalled: Bool = false
+    public var agyInstalled: Bool = false
+    public var claudeBridgeConnected: Bool = false
+    public var agyBridgeConnected: Bool = false
+    public var hooksConnected: Bool = false
+    public var launchAtLoginEnabled: Bool = false
+    public var registeredUsageKeys: [OfficialQuota.RegisteredKey] = []
+    public var officialCLIStates: [OfficialCLI: OfficialQuota.CLIState] = [:]
+    public var officialCLIBinaries: Set<OfficialCLI> = []
+    public var logRetentionDays: Int = 30
+    public var scannedAt: TimeInterval = 0
+
+    /// 跨 CLI 今日合计（避免 Claude 在 tokens 与 cliUsage 中重复计数，也不会因某家为 0 而漏掉另一家）。
+    public var todayCombinedSummary: (calls: Int, ctx: Int64, cacheRead: Int64, out: Int64, think: Int64, cacheHitRate: Double, cliParts: [(name: String, ctx: Int64)]) {
+        let hasClaudeRow = cliUsage.contains { $0.name.lowercased().contains("claude") }
+        var calls = 0
+        var ctx: Int64 = 0
+        var cacheRead: Int64 = 0
+        var out: Int64 = 0
+        var think: Int64 = 0
+        var parts: [(name: String, ctx: Int64)] = []
+
+        if hasClaudeRow {
+            for u in cliUsage where u.hasTokens {
+                let shortName = u.name.replacingOccurrences(of: " Code", with: "")
+                calls += u.requests
+                ctx += u.ctx
+                cacheRead += u.cacheRead
+                out += u.out
+                think += u.think
+                parts.append((shortName, u.ctx))
+            }
+        } else {
+            if tokens.todayContext > 0 || tokens.todayOutput > 0 {
+                calls += tokens.todayTurns
+                ctx += tokens.todayContext
+                cacheRead += tokens.todayCacheRead
+                out += tokens.todayOutput
+                think += tokens.todayThinking
+                parts.append(("Claude", tokens.todayContext))
+            }
+            for u in cliUsage where u.hasTokens && !u.name.lowercased().contains("claude") {
+                let shortName = u.name.replacingOccurrences(of: " Code", with: "")
+                calls += u.requests
+                ctx += u.ctx
+                cacheRead += u.cacheRead
+                out += u.out
+                think += u.think
+                parts.append((shortName, u.ctx))
+            }
+        }
+        parts.sort { $0.ctx > $1.ctx }
+        let hit = ctx > 0 ? Double(cacheRead) / Double(ctx) * 100.0 : 0.0
+        return (calls, ctx, cacheRead, out, think, hit, parts)
+    }
 }

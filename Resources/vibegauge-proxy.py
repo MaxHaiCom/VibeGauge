@@ -17,6 +17,7 @@ VibeGauge API 记账代理 —— 纯 stdlib，Python ≥ 3.9（/usr/bin/python3
 import gzip
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -29,7 +30,7 @@ import urllib.request
 import zlib
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 PORT = int(os.environ.get("VIBEGAUGE_PROXY_PORT", "18790"))
 DIR = os.path.expanduser(os.environ.get("VIBEGAUGE_DIR", "~/.config/vibegauge"))
@@ -51,11 +52,17 @@ PROVIDERS = [
 
 # 客户端 → 上游 不该透传的头；Accept-Encoding 去掉是为了拿到明文好解析
 DROP_REQ = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
-            "transfer-encoding", "upgrade", "host", "content-length", "accept-encoding"}
-DROP_RESP = {"transfer-encoding", "content-length", "connection", "keep-alive"}
+            "transfer-encoding", "upgrade", "host", "content-length", "accept-encoding", "expect"}
+DROP_RESP = {"transfer-encoding", "content-length", "connection", "keep-alive", "server", "date"}
+MAX_REQ_BODY = 64 * 1024 * 1024
+MAX_KEYS = 64
+KEY_TTL = 24 * 3600
+_conn_sem = threading.BoundedSemaphore(128)
 
 _lock = threading.Lock()
-_keys: Dict[str, Dict[str, str]] = {}      # "host#指纹" → {header: value}，只在内存
+_conf_lock = threading.Lock()
+_keys: Dict[str, Dict[str, str]] = {}      # "host#指纹" → {header: value}，只在内存（TTL 24h，上限 64）
+_key_seen: Dict[str, float] = {}
 _stats = {"calls": 0, "parsed": 0, "errors": 0}
 _hosts_seen: Dict[str, float] = {}
 
@@ -101,55 +108,93 @@ def _proxy_conf() -> Dict[str, Any]:
         mtime = os.stat(PROXY_CONF).st_mtime
     except OSError:
         mtime = None
-    c = _proxy_cache
-    if now - c["at"] < 30 and mtime == c["mtime"]:
-        return c["conf"]
-    conf: Dict[str, Any] = {}
-    if mtime is not None:
-        try:
-            j = json.load(open(PROXY_CONF, encoding="utf-8"))
-            conf = j if isinstance(j, dict) else {}
-        except (OSError, ValueError):
-            conf = {}
-    c.update(at=now, mtime=mtime, conf=conf)
-    return conf
+    with _conf_lock:
+        c = _proxy_cache
+        if now - c["at"] < 30 and mtime == c["mtime"]:
+            return c["conf"]
+        conf: Dict[str, Any] = {}
+        if mtime is not None:
+            try:
+                with open(PROXY_CONF, encoding="utf-8") as f:
+                    j = json.load(f)
+                conf = j if isinstance(j, dict) else {}
+            except (OSError, ValueError):
+                conf = {}
+        c.update(at=now, mtime=mtime, conf=conf)
+        return conf
 
 
 def _is_loopback(host: str) -> bool:
-    h = host.lower().strip("[]")
-    return h == "localhost" or h == "::1" or h.startswith("127.")
+    h = host.lower().strip("[]").rstrip(".")
+    if h in ("localhost", "0.0.0.0", "::"):
+        return True
+    if h.startswith("127."):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            return ip.ipv4_mapped.is_loopback or ip.ipv4_mapped.is_unspecified
+        return ip.is_loopback or ip.is_unspecified
+    except ValueError:
+        return False
 
 
 _conf_error = ""        # proxy.json 写错了什么（health 里报出来）
 
 
+def _match_no_proxy(host: str, hostport: str, entries) -> bool:
+    hl = host.lower().rstrip(".")
+    hpl = hostport.lower()
+    for raw in entries:
+        d = raw.strip().lower().lstrip("*.")
+        if not d:
+            continue
+        if ":" in d:
+            if hpl == d or hpl.endswith("." + d):
+                return True
+        elif hl == d or hl.endswith("." + d):
+            return True
+    return False
+
+
+def _set_conf_error(msg: str) -> None:
+    global _conf_error
+    with _conf_lock:
+        _conf_error = msg
+
+
+def _get_conf_error() -> str:
+    with _conf_lock:
+        return _conf_error
+
+
 def pick_proxy(scheme: str, host: str, hostport: Optional[str] = None) -> Optional[str]:
     """返回要走的 http:// 代理 URL，或 None = 直连。host 不含端口；hostport 带端口（例外列表可能按端口写）。"""
-    global _conf_error
     if _is_loopback(host):
         return None
     # IPv6 字面量目标：Python 3.9 的 set_tunnel 发 CONNECT 时不加方括号（CONNECT 2001:db8::1:443），代理解析不了。
-    # ponytail: 直连；真有需要再自己拼 CONNECT
     if ":" in host:
         return None
     conf = _proxy_conf()
     upstream, no_proxy = conf.get("upstream"), conf.get("no_proxy", [])
     if upstream is not None and not isinstance(upstream, str):
-        _conf_error, upstream = "upstream must be a string", "direct"     # 写了但写错：按直连，不偷偷退到系统代理
+        _set_conf_error("upstream must be a string")
+        upstream = "direct"     # 写了但写错：按直连，不偷偷退到系统代理
     elif not isinstance(no_proxy, list) or not all(isinstance(d, str) for d in no_proxy):
-        _conf_error, no_proxy = "no_proxy must be a list of strings", []
+        _set_conf_error("no_proxy must be a list of strings")
+        no_proxy = []
     else:
-        _conf_error = ""
+        _set_conf_error("")
     explicit = upstream if upstream is not None else os.environ.get("VIBEGAUGE_UPSTREAM_PROXY")
     if explicit is not None:
         explicit = explicit.strip()
         if explicit in ("", "direct"):
             return None
-        if any(host == d.lstrip("*.") or host.endswith("." + d.lstrip("*.")) for d in no_proxy):
+        if _match_no_proxy(host, hostport or host, no_proxy):
             return None
         p = urllib.parse.urlsplit(explicit)
         if p.scheme != "http" or not p.hostname:
-            _conf_error = "upstream must be http://host:port or \"direct\""
+            _set_conf_error("upstream must be http://host:port or \"direct\"")
             return None
         return explicit
     try:
@@ -224,9 +269,14 @@ def redact_path(path: str) -> str:
 
 def redact_text(s: str) -> str:
     # 异常会夹带 URL、认证头或上游回显；必须先脱敏再截断，免得只截掉凭据的识别部分。
+    s = re.sub(r"://[^/@\s]+@", "://***@", s)
     s = re.sub(r"\?[^\s\"']*", "?…", s)
-    s = re.sub(r"(\bBearer\s+|\b(?:key|token)\s*=\s*[\"']?)([^\s\"'&,;]+)",
+    s = re.sub(r"(\b(?:Bearer|Basic)\s+|\b(?:key|token|secret)\s*=\s*[\"']?)([^\s\"'&,;]+)",
                lambda m: m[1] + m[2][:4] + "…", s, flags=re.IGNORECASE)
+    s = re.sub(r'("(?:api_?key|token|secret)"\s*:\s*")([^"]+)"',
+               lambda m: m[1] + m[2][:4] + '…"', s, flags=re.IGNORECASE)
+    # 智谱 GLM 点分密钥 {hex}.{secret}：整段打码，防止后段密钥泄露
+    s = re.sub(r"\b[0-9a-fA-F]{16,}\.[A-Za-z0-9_-]{8,}\b", lambda m: m[0][:4] + "…", s)
     s = re.sub(r"(?<![A-Za-z0-9_-])(?:sk-(?:ant-|or-)?|ark-|AIza)[A-Za-z0-9_./+=-]+…?",
                lambda m: m[0][:4] + "…", s)
     return re.sub(r"(?<![A-Za-z0-9_+/-])[A-Za-z0-9_+/-]{32,}={0,2}",
@@ -242,20 +292,44 @@ def host_matches(host: str, domain: str) -> bool:
     return h == domain or h.endswith("." + domain)
 
 
-def capture_key(host: str, headers) -> Optional[str]:
+def _prune_memory_maps(now: float) -> None:
+    for k in [k for k, t in _key_seen.items() if now - t > KEY_TTL]:
+        _key_seen.pop(k, None)
+        _keys.pop(k, None)
+    if len(_keys) > MAX_KEYS:
+        for k, _ in sorted(_key_seen.items(), key=lambda kv: kv[1])[: len(_keys) - MAX_KEYS]:
+            _key_seen.pop(k, None)
+            _keys.pop(k, None)
+    for h in [h for h, t in _hosts_seen.items() if now - t > KEY_TTL]:
+        _hosts_seen.pop(h, None)
+    if len(_hosts_seen) > MAX_KEYS:
+        for h, _ in sorted(_hosts_seen.items(), key=lambda kv: kv[1])[: len(_hosts_seen) - MAX_KEYS]:
+            _hosts_seen.pop(h, None)
+
+
+def _extract_auth_headers(headers) -> Tuple[Dict[str, str], Optional[str]]:
     found = {}
     for name in ("x-api-key", "authorization", "x-goog-api-key"):
         v = headers.get(name)
         if v:
             found[name] = v
     if not found:
-        return None
+        return {}, None
     v = next(iter(found.values()))
-    fp = key_fingerprint(v)
+    return found, key_fingerprint(v)
+
+
+def capture_key(host: str, headers) -> Optional[str]:
+    found, fp = _extract_auth_headers(headers)
+    if not fp:
+        return None
+    now = time.time()
     # 按「上游 + 账户」分开存：同一上游换着用两个 key 时，余额 / 套餐探针各查各的，不互相覆盖
     with _lock:
         _keys["%s#%s" % (host, fp)] = found
-        _hosts_seen[host] = time.time()
+        _key_seen["%s#%s" % (host, fp)] = now
+        _hosts_seen[host] = now
+        _prune_memory_maps(now)
     return fp
 
 
@@ -363,6 +437,8 @@ class UsageParser:
         self.discard_line = False
         self.discard_event = False
         self.after_cr = False
+        self._bom_buf = bytearray()
+        self._bom_done = False
         self.error: Optional[str] = None
         enc = encoding.strip().lower()
         self.decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if enc == "gzip" else None
@@ -408,6 +484,16 @@ class UsageParser:
         self.discard_line = False
 
     def _plain(self, data: bytes) -> None:
+        if not self._bom_done:
+            self._bom_buf.extend(data)
+            if b"\xef\xbb\xbf".startswith(bytes(self._bom_buf)) and len(self._bom_buf) < 3:
+                return
+            combined = bytes(self._bom_buf)
+            self._bom_buf.clear()
+            self._bom_done = True
+            data = combined[3:] if combined.startswith(b"\xef\xbb\xbf") else combined
+            if not data:
+                return
         if self.mode is None:
             # 兼容漏报 Content-Type 的上游；最多暂存少量前缀，不等待整个响应。
             data = bytes(self.buf) + data
@@ -415,12 +501,10 @@ class UsageParser:
             data = data.lstrip(b" \t\r\n")
             if not data:
                 return
-            if any(prefix.startswith(data) for prefix in (b"data:", b"event:", b"\xef\xbb\xbf")):
+            if any(prefix.startswith(data) for prefix in (b"data:", b"event:", b"id:", b"retry:")):
                 self.buf.extend(data)
                 return
-            if data.startswith(b"\xef\xbb\xbf"):
-                data = data[3:]
-            self.mode = "sse" if data.startswith((b"data:", b"event:", b":")) else "json"
+            self.mode = "sse" if data.startswith((b"data:", b"event:", b"id:", b"retry:", b":")) else "json"
         if self.mode == "json":
             if len(self.buf) + len(data) > self.JSON_LIMIT:
                 self.fail("json_body_too_large")
@@ -457,6 +541,9 @@ class UsageParser:
             lines, rest = lines + [rest], b""
         self.buf = bytearray(rest)
         for line in lines:
+            if self.discard_line:
+                self.discard_line = False
+                continue
             line = line.strip()
             if len(line) > self.EVENT_LIMIT:            # 完整行和未完成行同一个上限，结果不随网络分块位置变
                 self.fail("ndjson_line_too_large")
@@ -465,7 +552,7 @@ class UsageParser:
         if len(self.buf) > self.EVENT_LIMIT:
             self.fail("ndjson_line_too_large")
             self.buf.clear()
-            self.mode = "discard"
+            self.discard_line = True                    # 只丢弃当前超长行，保留后续 done:true 尾行
 
     def _part(self, part: bytes) -> None:
         if self.discard_line:
@@ -496,6 +583,11 @@ class UsageParser:
             self.decode_failed = True
 
     def finish(self, complete: bool = True) -> Dict[str, Any]:
+        if not self._bom_done and self._bom_buf:
+            tail = bytes(self._bom_buf)
+            self._bom_buf.clear()
+            self._bom_done = True
+            self._plain(tail)
         if not complete:
             self.fail("incomplete_response")
         if self.decoder is not None and not self.decoder.eof:
@@ -503,20 +595,30 @@ class UsageParser:
         if self.mode == "json" and complete and not self.decode_failed:
             body = bytes(self.buf)
             try:
-                json.loads(body)
-                self._json(body)
-            except (ValueError, UnicodeError, RecursionError):
+                j = json.loads(body)
+                apply_json(self.u, j)
+                if isinstance(j, dict) and (j.get("type") in ("error", "response.failed", "response.incomplete")
+                                           or j.get("error") or j.get("status") in ("failed", "incomplete")):
+                    self.fail("upstream_response_error")
+            except (ValueError, UnicodeError, RecursionError, TypeError, OverflowError):
                 # 漏报 Content-Type 的 NDJSON（多行各一个 JSON）：逐行解析
                 if body.strip().count(b"\n") >= 1:
                     self.buf.clear()
                     self.mode = "ndjson"
                     self._ndjson(body, final=True)
                 else:
-                    self._json(body)
+                    self.fail("invalid_usage_json")
         elif self.mode == "ndjson" and not self.decode_failed:
             self._ndjson(b"", final=complete)
-        elif self.mode == "sse" and (self.buf or self.event or self.discard_line or self.discard_event):
-            self.fail("incomplete_sse_event")
+        elif self.mode == "sse":
+            # 兼容流尾只发 `data: [DONE]\n`（无第二个空行）的 OpenAI 兼容中转
+            rem_event = bytes(self.event).strip()
+            rem_buf = bytes(self.buf).strip()
+            benign_tail = (not self.discard_line and not self.discard_event
+                           and rem_buf in (b"", b"data: [DONE]", b"data:[DONE]")
+                           and rem_event in (b"", b"[DONE]"))
+            if not benign_tail:
+                self.fail("incomplete_sse_event")
         if not self.u["parsed"]:
             self.fail("usage_not_found")
         elif self.mode in ("sse", "ndjson") and not self.u.get("_final_usage"):
@@ -541,6 +643,22 @@ def parse_usage(req_model: Optional[str], content_type: str, body: bytes, encodi
 # ---------------------------------------------------------------- 代理
 
 class ProxyServer(ThreadingHTTPServer):
+    def process_request(self, request, client_address):
+        if not _conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            _conn_sem.release()
+
     def handle_error(self, request, client_address):
         # stdlib 默认会把未捕获异常直接打进 stderr（LaunchAgent 的 proxy.log）。
         log_exception(*sys.exc_info())
@@ -549,6 +667,7 @@ class ProxyServer(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "VibeGaugeProxy/1"
+    timeout = 60
 
     def log_message(self, fmt, *args):  # 安静
         pass
@@ -586,33 +705,106 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _read_body(self) -> bytes:
-        if (self.headers.get("Transfer-Encoding") or "").lower() == "chunked":
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        if te:
+            if te.split(",")[-1].strip() != "chunked":
+                raise ValueError("unsupported transfer-encoding")
             out = bytearray()
             while True:
-                size_line = self.rfile.readline().strip()
-                size = int(size_line.split(b";")[0] or b"0", 16)
+                size_line = self.rfile.readline()
+                if not size_line:
+                    raise ValueError("truncated chunk size")
+                size_token = size_line.strip().split(b";")[0]
+                if not size_token:
+                    raise ValueError("empty chunk size")
+                size = int(size_token, 16)
+                if size < 0:
+                    raise ValueError("negative chunk size")
                 if size == 0:
-                    self.rfile.readline()
+                    # 读完全部 trailer 直到空行，避免污染 keep-alive 连接的下一条请求
+                    while True:
+                        trailer = self.rfile.readline()
+                        if not trailer or trailer in (b"\r\n", b"\n"):
+                            break
                     break
-                out += self.rfile.read(size)
-                self.rfile.readline()
+                if len(out) + size > MAX_REQ_BODY:
+                    raise OverflowError("request body too large")
+                chunk = self.rfile.read(size)
+                if len(chunk) != size:
+                    raise ValueError("truncated chunk body")
+                out += chunk
+                crlf = self.rfile.readline()
+                if crlf not in (b"\r\n", b"\n"):
+                    raise ValueError("missing chunk terminator")
             return bytes(out)
-        length = int(self.headers.get("Content-Length") or 0)
-        return self.rfile.read(length) if length else b""
+        cl_headers = self.headers.get_all("Content-Length", [])
+        if not cl_headers:
+            return b""
+        if len(set(v.strip() for v in cl_headers)) != 1:
+            raise ValueError("conflicting content-length")
+        raw_len = cl_headers[0].strip()
+        if not raw_len.isdigit():
+            raise ValueError("invalid content-length")
+        length = int(raw_len)
+        if length > MAX_REQ_BODY:
+            raise OverflowError("request body too large")
+        if length == 0:
+            return b""
+        data = self.rfile.read(length)
+        if len(data) != length:
+            raise ValueError("truncated request body")
+        return data
+
+    def _parse_target(self, path: str) -> Optional[Tuple[str, str, str]]:
+        m = re.match(r"^/(https?)://([^/]+)(/.*)?$", path)
+        if not m:
+            return None
+        scheme, raw_authority, rest = m.group(1), m.group(2), m.group(3) or "/"
+        # 拒绝对 authority 携带 userinfo / query / fragment（防止凭据落入日志与 health）
+        if any(ch in raw_authority for ch in ("@", "?", "#", "\\", " ", "\t", "\r", "\n")):
+            return None
+        try:
+            sp = urllib.parse.urlsplit("%s://%s%s" % (scheme, raw_authority, rest))
+            if sp.username or sp.password or not sp.hostname:
+                return None
+            _ = sp.port
+        except ValueError:
+            return None
+        port = self.server.server_address[1]
+        target_port = sp.port or (443 if scheme == "https" else 80)
+        # 拦截自递归指向代理自身端口的请求
+        if _is_loopback(sp.hostname) and target_port == port:
+            return None
+        hostport = sp.netloc
+        path_and_query = (sp.path or "/") + (("?" + sp.query) if sp.query else "")
+        return scheme, hostport, path_and_query
 
     def _proxy(self) -> None:
         if self.path.startswith("/_vibegauge/health"):
             with _lock:
-                return self._json(200, {"ok": True, "port": PORT, "uptime_s": int(time.time() - START),
-                                        "calls": _stats["calls"], "parsed": _stats["parsed"], "errors": _stats["errors"],
-                                        "hosts": sorted(_hosts_seen.keys()), "dir": DIR,
-                                        "upstream": redact_proxy(pick_proxy("https", "api.example.com")),
-                                        "upstream_error": _conf_error})
-        m = re.match(r"^/(https?)://([^/]+)(/.*)?$", self.path)
-        if not m:
-            return self._json(400, {"error": "path must be /https://HOST/...  e.g. ANTHROPIC_BASE_URL=http://127.0.0.1:%d/https://api.anthropic.com" % PORT})
-        scheme, hostport, rest = m.group(1), m.group(2), m.group(3) or "/"
-        body = self._read_body()
+                calls = _stats["calls"]
+                parsed = _stats["parsed"]
+                errors = _stats["errors"]
+                hosts = sorted(_hosts_seen.keys())
+            upstream_label = redact_proxy(pick_proxy("https", "api.example.com"))
+            conf_err = _get_conf_error()
+            return self._json(200, {"ok": True, "port": PORT, "uptime_s": int(time.time() - START),
+                                    "calls": calls, "parsed": parsed, "errors": errors,
+                                    "hosts": hosts, "dir": DIR,
+                                    "upstream": upstream_label,
+                                    "upstream_error": conf_err})
+        target = self._parse_target(self.path)
+        if target is None:
+            return self._json(400, {"error": "path must be /https://HOST/... without credentials or self-recursion"})
+        scheme, hostport, rest = target
+        try:
+            body = self._read_body()
+        except OverflowError:
+            self.close_connection = True
+            return self._json(413, {"error": "request body exceeds limit"})
+        except ValueError as e:
+            self.close_connection = True
+            return self._json(400, {"error": str(e)})
         req_model = None
         stream = False
         if body:
@@ -633,7 +825,7 @@ class Handler(BaseHTTPRequestHandler):
         hdrs["Accept-Encoding"] = "identity"
         if body:
             hdrs["Content-Length"] = str(len(body))
-        key_fp = capture_key(hostport, self.headers)
+        _, key_fp = _extract_auth_headers(self.headers)
         record = self.command == "POST"          # GET /models、/auth/key 之类只转发不记账
 
         t0 = time.time()
@@ -653,12 +845,15 @@ class Handler(BaseHTTPRequestHandler):
             conn.request(self.command, rest, body=body, headers=hdrs)
             sent = True
             resp = conn.getresponse()
+            if resp.status < 400 or resp.status == 429:
+                capture_key(hostport, self.headers)
             rec["status"] = resp.status
             rl = quota_headers(resp)
             if rl:
                 rec["rl"] = rl
+            no_body = resp.status in (204, 304) or (100 <= resp.status < 200)
             clen = resp.getheader("Content-Length")
-            chunked = clen is None
+            chunked = (not no_body) and (resp.chunked or clen is None or "," in clen)
             parser = UsageParser(req_model, resp.getheader("Content-Type") or "",
                                  resp.getheader("Content-Encoding") or "")
             phase = "client"
@@ -667,32 +862,34 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in resp.getheaders():
                 if k.lower() not in DROP_RESP:
                     self.send_header(k, v)
-            if chunked:
-                self.send_header("Transfer-Encoding", "chunked")
-            else:
-                self.send_header("Content-Length", clen)
-            self.send_header("Connection", "keep-alive")
+            if not no_body:
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                elif clen is not None:
+                    self.send_header("Content-Length", clen.strip())
+            self.send_header("Connection", "close" if self.close_connection else "keep-alive")
             self.end_headers()
-            while True:
-                phase = "upstream"
-                data = resp.read1(65536)          # 有多少给多少，SSE 不等满块
-                if not data:
-                    # read1 与 read 不同：Content-Length 未读满也可能直接返回 EOF。
-                    if resp.length not in (None, 0):
-                        raise http.client.IncompleteRead(b"", resp.length)
-                    break
-                received += len(data)
-                parser.feed(data)
+            if not no_body:
+                while True:
+                    phase = "upstream"
+                    data = resp.read1(65536)          # 有多少给多少，SSE 不等满块
+                    if not data:
+                        # read1 与 read 不同：Content-Length 未读满也可能直接返回 EOF。
+                        if resp.length not in (None, 0):
+                            raise http.client.IncompleteRead(b"", resp.length)
+                        break
+                    received += len(data)
+                    parser.feed(data)
+                    phase = "client"
+                    if chunked:
+                        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+                    else:
+                        self.wfile.write(data)
+                    self.wfile.flush()
                 phase = "client"
                 if chunked:
-                    self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
-                else:
-                    self.wfile.write(data)
-                self.wfile.flush()
-            phase = "client"
-            if chunked:
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
             complete = True
         except Exception as e:
             # 已发响应头后只能断开，不能再写 502 或成功的 chunked 结束符。
@@ -745,11 +942,15 @@ def _get_json(host: str, path: str, headers: Dict[str, str], timeout: int = 15) 
 
 
 def _bearer(hdrs: Dict[str, str]) -> Dict[str, str]:
+    k = hdrs.get("x-api-key") or hdrs.get("x-goog-api-key")
+    if k and not hdrs.get("authorization"):
+        return {"Authorization": "Bearer " + k}
     a = hdrs.get("authorization")
+    if k:
+        return {"Authorization": "Bearer " + k}
     if a:
         return {"Authorization": a}
-    k = hdrs.get("x-api-key") or hdrs.get("x-goog-api-key") or ""
-    return {"Authorization": "Bearer " + k}
+    return {"Authorization": "Bearer "}
 
 
 def _ms_to_s(v: Any) -> Optional[float]:
@@ -857,38 +1058,44 @@ PROBES = [
 
 def quota_loop() -> None:
     while True:
-        time.sleep(30 if time.time() - START < 60 else QUOTA_INTERVAL)
-        with _lock:
-            snapshot = dict(_keys)
-        if not snapshot:
-            continue
-        result: Dict[str, Any] = {}
         try:
-            if os.path.exists(QUOTA):
-                result = json.load(open(QUOTA, encoding="utf-8"))
+            time.sleep(30 if time.time() - START < 60 else QUOTA_INTERVAL)
+            with _lock:
+                _prune_memory_maps(time.time())
+                snapshot = dict(_keys)
+            if not snapshot:
+                continue
+            result: Dict[str, Any] = {}
+            try:
+                if os.path.exists(QUOTA):
+                    with open(QUOTA, encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        result = loaded if isinstance(loaded, dict) else {}
+            except Exception:
+                result = {}
+            # 旧版只按 host 记的条目分不清是哪个账户的，写新格式时清掉
+            result = {k: v for k, v in result.items() if "#" in k}
+            changed = False
+            for entry, hdrs in snapshot.items():
+                host = entry.split("#", 1)[0]
+                for sub, fn in PROBES:
+                    if not host_matches(host, sub):
+                        continue
+                    row = {"provider": provider_of(host), "captured_at": time.time()}
+                    try:
+                        row.update(fn(dict(hdrs, **{":host": host})))
+                    except Exception as e:
+                        row["error"] = redact_text(str(e))[:160]
+                    result[entry] = row
+                    changed = True
+            if changed:
+                ensure_dir()
+                tmp = QUOTA + ".tmp"
+                with open(tmp, "w", encoding="utf-8", opener=private_opener) as f:
+                    json.dump(result, f, ensure_ascii=False, indent=1)
+                os.replace(tmp, QUOTA)
         except Exception:
-            result = {}
-        # 旧版只按 host 记的条目分不清是哪个账户的，写新格式时清掉
-        result = {k: v for k, v in result.items() if "#" in k}
-        changed = False
-        for entry, hdrs in snapshot.items():
-            host = entry.split("#", 1)[0]
-            for sub, fn in PROBES:
-                if not host_matches(host, sub):
-                    continue
-                row = {"provider": provider_of(host), "captured_at": time.time()}
-                try:
-                    row.update(fn(dict(hdrs, **{":host": host})))
-                except Exception as e:
-                    row["error"] = redact_text(str(e))[:160]
-                result[entry] = row
-                changed = True
-        if changed:
-            ensure_dir()
-            tmp = QUOTA + ".tmp"
-            with open(tmp, "w", encoding="utf-8", opener=private_opener) as f:
-                json.dump(result, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, QUOTA)
+            log_exception(*sys.exc_info())
 
 
 # ---------------------------------------------------------------- 自测
@@ -1054,6 +1261,10 @@ def selftest() -> None:
                 return
             if self.path == "/missing-final-usage":
                 self.send_sse([initial_event])
+                return
+            if self.path == "/empty-204":
+                self.send_response(204)
+                self.end_headers()
                 return
             if self.path == "/oversized-event":
                 self.send_sse([initial_event, b'data: {"text":"',
@@ -1437,6 +1648,70 @@ def selftest() -> None:
             time.tzset()
     assert _iso_to_s(None) is None and _iso_to_s("not-a-date") is None
     assert _iso_to_s("2024-01-01 00:00:00") == 1704067200
+
+    # v1.4 安全与协议边界回归：loopback、脱敏、自递归/畸形目标 400、负/冲突 Content-Length、分块请求+trailer、204、尾行 DONE、NDJSON 单行超限跳过
+    assert _is_loopback("127.0.0.1") and _is_loopback("::1") and _is_loopback("::ffff:127.0.0.1")
+    assert _is_loopback("0.0.0.0") and _is_loopback("::") and _is_loopback("localhost.")
+    assert not _is_loopback("localhost.example.com") and not _is_loopback("192.0.2.1")
+    red = redact_text("Basic dXNlcjpwYXNz http://u:secret@example.test 1234567890abcdef.AbCdEfGh12345678")
+    assert "dXNlcjpwYXNz" not in red and "secret" not in red and "AbCdEfGh12345678" not in red, red
+
+    def raw_status(req: bytes) -> int:
+        with socket.create_connection(("127.0.0.1", pport), timeout=5) as s:
+            s.sendall(req)
+            resp = http.client.HTTPResponse(s)
+            resp.begin()
+            code = resp.status
+            resp.read()
+            resp.close()
+            return code
+
+    assert raw_status(f"GET /http://127.0.0.1:{pport}/loop HTTP/1.1\r\nHost: 127.0.0.1:{pport}\r\nConnection: close\r\n\r\n".encode()) == 400
+    assert raw_status(f"GET /http://user:pw@127.0.0.1:{mport}/ok HTTP/1.1\r\nHost: 127.0.0.1:{pport}\r\nConnection: close\r\n\r\n".encode()) == 400
+    assert raw_status(f"GET /http://127.0.0.1:{mport}?q=1/ok HTTP/1.1\r\nHost: 127.0.0.1:{pport}\r\nConnection: close\r\n\r\n".encode()) == 400
+    assert raw_status(f"POST /http://127.0.0.1:{mport}/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{pport}\r\nContent-Length: -1\r\nConnection: close\r\n\r\n".encode()) == 400
+    assert raw_status(f"POST /http://127.0.0.1:{mport}/v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{pport}\r\nContent-Length: 2\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhi".encode()) == 400
+    chunk_req = (
+        f"POST /http://127.0.0.1:{mport}/v1/chat/completions HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{pport}\r\nTransfer-Encoding: chunked\r\nTrailer: X-Test\r\nConnection: close\r\n\r\n"
+        "2\r\n{}\r\n0\r\nX-Test: ok\r\n\r\n"
+    ).encode()
+    prev_chunk = len(records())
+    assert raw_status(chunk_req) == 200
+    await_record(prev_chunk, "/v1/chat/completions")
+    prev_204 = len(records())
+    with socket.create_connection(("127.0.0.1", pport), timeout=5) as s:
+        s.sendall(f"POST /http://127.0.0.1:{mport}/empty-204 HTTP/1.1\r\nHost: 127.0.0.1:{pport}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode())
+        r204 = http.client.HTTPResponse(s)
+        r204.begin()
+        assert r204.status == 204 and r204.read() == b""
+        r204.close()
+    await_record(prev_204, "/empty-204")
+
+    # SSE 尾部 data: [DONE] 无空行也能正常收尾；NDJSON 单行超限跳过后仍能解析后续 done:true
+    p_done = UsageParser(None, "text/event-stream", "")
+    p_done.feed(b'data: {"model":"m","usage":{"prompt_tokens":12,"completion_tokens":3}}\n\ndata: [DONE]\n')
+    u_done = p_done.finish(True)
+    assert u_done["parsed"] and u_done["ctx"] == 12 and u_done["out"] == 3, u_done
+    p_nd = UsageParser(None, "application/x-ndjson", "")
+    p_nd.feed(b'{"model":"big","pad":"' + b"z" * (UsageParser.EVENT_LIMIT + 10) + b'"}\n')
+    p_nd.feed(b'{"model":"qwen3","done":true,"prompt_eval_count":21,"eval_count":7}\n')
+    u_nd = p_nd.finish(True)
+    assert u_nd["ctx"] == 21 and u_nd["out"] == 7 and u_nd["error"] == "ndjson_line_too_large", u_nd
+
+    # P2-15 回归：SSE 响应带 UTF-8 BOM 时，任意 Content-Type 与任意分块切点都不丢用量
+    bom_sse = b'\xef\xbb\xbfdata: {"model":"m","usage":{"prompt_tokens":12,"completion_tokens":3}}\n\n'
+    for ct in ("", "text/event-stream"):
+        for cuts in ([], [1], [2], [1, 2], list(range(1, len(bom_sse)))):
+            p_bom = UsageParser(None, ct, "")
+            pos = 0
+            for c in cuts:
+                p_bom.feed(bom_sse[pos:c])
+                pos = c
+            p_bom.feed(bom_sse[pos:])
+            u_bom = p_bom.finish(True)
+            assert u_bom["parsed"] and u_bom["ctx"] == 12 and u_bom["out"] == 3, (ct, cuts, u_bom)
+
     rows = records()
     assert _stats["calls"] == len(rows) - 1, (rows, _stats)  # 排除权限测试的手工记录
     assert _stats["parsed"] == sum(bool(row.get("parsed")) for row in rows), _stats

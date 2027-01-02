@@ -257,6 +257,10 @@ Plans differ in how they meter, so the file describes the rules rather than assu
 | `logRetentionDays` | `30` | Session logs older than this are offered for cleanup (minimum 7) |
 | `autoCleanEnabled` | off | Silently reap confirmed orphan processes |
 | `thresholdNotifyEnabled` | on | Notify when memory, disk, or a quota crosses its threshold, and once per quota cycle when a reported (not estimated or stale) quota is projected to run out before its reset, after the projection has held for 15 minutes |
+| `quietHoursEnabled` | off | Mute routine notifications during `[quietHoursStart, quietHoursEnd)`; critical threshold alerts still notify |
+| `quietHoursStart` | `23` | Local hour (0–23) when quiet hours begin |
+| `quietHoursEnd` | `8` | Local hour (0–23) when quiet hours end (wraps past midnight) |
+| `codexRemoteMergeEnabled` | on | When off, stops SSH pulls of remote Codex quota while keeping `codexRemoteHost`; mismatched plans are always isolated |
 | `proxyPort` | `18790` | Accounting proxy port (1024–65535). Reinstall the proxy after changing |
 | `clashAPI` | `http://127.0.0.1:9090` | Clash / mihomo / sing-box controller for the Network tab; loopback only |
 | `clashSecret` | none | Controller secret |
@@ -271,6 +275,8 @@ The app also stores internal state: UI (`vg.tab`, `vg.fiveTabsMigrated`), notifi
 | Command | Effect |
 |---|---|
 | `VibeGauge --selftest` | Offline deterministic tests (temp dirs, built-in fixtures). Exit 0 = pass |
+| `VibeGauge --json` | Prints a redacted headless JSON snapshot (`schema_version: 1`: memory, disk, platforms, recommendation). Exit 0 = success |
+| `VibeGauge --memory-check` | Prints a redacted snapshot of AI process memory pressure, current swap GiB, per-platform session counts/RSS/footprint, and duplicate MCP services |
 | `VibeGauge --diagnose` | Prints a snapshot of this machine for bug reports: egress and gateway IPs, command lines, and the remote Codex host are masked; provider host names are shown. Exit 1 if background collection timed out |
 | `VibeGauge --install-proxy` / `--uninstall-proxy` | Install / remove the accounting proxy LaunchAgent |
 | `python3 vibegauge-proxy.py --selftest` | Proxy self-test against a local fake upstream |

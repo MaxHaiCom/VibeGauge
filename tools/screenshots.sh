@@ -7,4 +7,4 @@ BIN="$(mktemp -d)/screenshots"
 swiftc -parse-as-library -target arm64-apple-macosx14.0 \
     -framework Cocoa -framework SwiftUI -framework ServiceManagement -framework UserNotifications \
     $(ls Sources/*.swift | grep -v '/main.swift$') tools/screenshots.swift -o "$BIN"
-"$BIN" "$OUT"
+"$BIN" "$OUT" "${@:2}"

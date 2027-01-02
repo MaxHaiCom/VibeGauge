@@ -75,7 +75,8 @@ When using autonomous coding agents like **Claude Code**, **OpenAI Codex**, **Go
   - **Sessions waiting on you** (optional, Claude Code hooks): which sessions wait for approval or input, and for how long; a notification after a minute. Observe-only: it records event types and times, never answers a prompt.
   - **Session context**: how full each active Claude / Codex session's context window is, and today's compactions.
   - **Local Model Probing**: Ollama, LM Studio (including headless llmster), llama.cpp (`llama-server`), and MLX (`mlx_lm.server`): online with which models loaded, online but idle, or process running but not answering. Read-only local requests; never triggers a model load.
-  - **Forecast that knows you sleep**: Weekly quotas are projected from *your* last 7 days of usage — which hours you actually code (from local CLI logs) and how much you used last cycle — so a busy evening isn't extrapolated through the night. 5-hour windows use the recent pace.
+  - **Forecast that knows you sleep & advisor strip**: Weekly quotas are projected from *your* last 7 days of usage — which hours you actually code (from local CLI logs) and how much you used last cycle — so a busy evening isn't extrapolated through the night. 5-hour windows use the recent pace. The Plans tab also adds a compact advisor strip highlighting headroom and upcoming `<24h` resets.
+  - **AI process memory & quiet hours**: The Mac tab unifies kernel memory pressure and swap trends with an expandable AI session tree (RSS vs. physical footprint and duplicate MCP services), adds report-only dev caches (`~/.cache/uv`, `~/.bun/install/cache`, `~/.cache/huggingface`), and lets you mute routine alerts during quiet hours (critical alerts still notify).
 - 📈 **Today's Token Analytics & Prompt Cache ROI**:
   - Aggregated daily stats: hundreds of millions in context tokens, output tokens, and thinking/reasoning tokens.
   - Real-time Prompt Cache hit rate calculations (e.g. 97.4% hit rate).
@@ -128,6 +129,12 @@ open VibeGauge.app
 ```bash
 # Offline deterministic tests: temp dirs + built-in log fixtures, no real logs, no network
 ./VibeGauge.app/Contents/MacOS/VibeGauge --selftest
+
+# Redacted headless JSON snapshot for scripts and automation (schema_version: 1)
+./VibeGauge.app/Contents/MacOS/VibeGauge --json
+
+# Read-only AI process memory pressure and swap trend snapshot
+./VibeGauge.app/Contents/MacOS/VibeGauge --memory-check
 
 # Local diagnostic snapshot for bug reports (IPs and command lines masked; no UI launched)
 ./VibeGauge.app/Contents/MacOS/VibeGauge --diagnose

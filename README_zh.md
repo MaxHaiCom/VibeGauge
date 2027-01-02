@@ -71,7 +71,8 @@
   - **待处理会话**（可选，Claude Code Hook）：哪个会话在等你批准或输入、等了多久，超过 1 分钟提醒一次。只观察：记事件类型和时间，从不替你批准。
   - **会话上下文**：每个活跃的 Claude / Codex 会话上下文用了多少、今天压缩过几次。
   - **本地运行探测**：Ollama、LM Studio（含独立版 llmster）、llama.cpp（`llama-server`）、MLX（`mlx_lm.server`）：区分「在线 · 已加载哪些模型」「在线但空载」「进程在跑但接口没应答」。只发本机只读请求，不会触发加载模型。
-  - **懂你作息的额度预测**：周额度按**你自己近 7 天**的使用情况推算——几点在用（来自本地 CLI 日志）、上个周期用了多少——晚上猛用一阵不会被外推成通宵都在烧。5 小时窗口仍看近期节奏。
+  - **懂你作息的额度预测 & 切换建议条**：周额度按**你自己近 7 天**的使用情况推算——几点在用（来自本地 CLI 日志）、上个周期用了多少——晚上猛用一阵不会被外推成通宵都在烧。5 小时窗口仍看近期节奏。订阅页顶部还会根据各家剩余裕度与 24h 内即将重置的窗口给出简短建议条。
+  - **AI 进程内存与静默时段**：系统页展示内核内存压力、Swap 趋势，并可展开查看各 AI 会话（Claude / Codex / Gemini / Grok / Kimi）的 RSS / 物理足迹与重复 MCP 服务；只统计不清理新增 `~/.cache/uv`、`~/.bun/install/cache`、`~/.cache/huggingface`。设置页支持静默时段（默认 23:00–08:00，仅暂缓普通通知，危急告警仍提醒）。
 - 📈 **今日 Token 用量与缓存命中率大盘**：
   - 汇总今日总调用轮次、亿级上下文规模、输出 Token、思考（Thinking）Token。
   - 实时计算 Prompt Cache 命中率（精准展示 97%+ 缓存命中）。
@@ -124,6 +125,12 @@ open VibeGauge.app
 ```bash
 # 离线确定性测试：临时目录 + 内置日志样本，不读本机真实日志、不联网
 ./VibeGauge.app/Contents/MacOS/VibeGauge --selftest
+
+# 脱敏 JSON 快照（供脚本 / 状态栏集成，schema_version: 1）
+./VibeGauge.app/Contents/MacOS/VibeGauge --json
+
+# AI 进程内存压力与 Swap 趋势快照（脱敏只读）
+./VibeGauge.app/Contents/MacOS/VibeGauge --memory-check
 
 # 本机诊断快照，报 Bug 时贴这个（IP 与命令行已脱敏，不启动 UI）
 ./VibeGauge.app/Contents/MacOS/VibeGauge --diagnose

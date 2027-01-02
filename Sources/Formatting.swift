@@ -26,6 +26,7 @@ public enum Fmt {
         return out.isEmpty ? raw : out
     }
 
+    private static let formatterLock = NSLock()
     private static let isoFrac: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -43,6 +44,7 @@ public enum Fmt {
         if let r = s.range(of: #"\.\d{4,}"#, options: .regularExpression) {
             s.replaceSubrange(r, with: s[r].prefix(4))
         }
+        formatterLock.lock(); defer { formatterLock.unlock() }
         return (isoFrac.date(from: s) ?? isoPlain.date(from: s))?.timeIntervalSince1970
     }
 
@@ -65,7 +67,25 @@ public enum Fmt {
     }()
 
     public static func dateText(_ t: TimeInterval) -> String {
-        dateFmt.string(from: Date(timeIntervalSince1970: t))
+        formatterLock.lock(); defer { formatterLock.unlock() }
+        return dateFmt.string(from: Date(timeIntervalSince1970: t))
+    }
+
+    /// 千分位金额格式化（如 `2,233.80 USD`）
+    public static func currency(_ value: Double, _ code: String) -> String {
+        guard value.isFinite else { return "—" }
+        let fixed = String(format: "%.2f", value)
+        let parts = fixed.split(separator: ".", maxSplits: 1)
+        let neg = parts[0].hasPrefix("-")
+        let digits = neg ? String(parts[0].dropFirst()) : String(parts[0])
+        var grouped = ""
+        for (i, ch) in digits.reversed().enumerated() {
+            if i > 0, i % 3 == 0 { grouped.append(",") }
+            grouped.append(ch)
+        }
+        let intPart = (neg ? "-" : "") + String(grouped.reversed())
+        let frac = parts.count > 1 ? ".\(parts[1])" : ""
+        return code.isEmpty ? "\(intPart)\(frac)" : "\(intPart)\(frac) \(code)"
     }
 
     /// 紧凑相对时间（卡片脚注用）："刚刚" / "12m前" / "16h前" / "3d前"
@@ -83,14 +103,17 @@ public enum Fmt {
         return f
     }()
 
+    private static let usageResetRegex = try? NSRegularExpression(pattern: #"try again (?:at|on)\s+([A-Za-z]{3,})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})[,\s]+(\d{1,2}):(\d{2})\s*([AaPp])\.?[Mm]"#)
+
     /// Codex 额度耗尽文案里的重置时间："...try again at Sep 19th, 2026 5:03 PM." → epoch（按本机时区）
     public static func parseUsageLimitReset(_ message: String) -> TimeInterval? {
-        guard let re = try? NSRegularExpression(pattern: #"try again (?:at|on)\s+([A-Za-z]{3,})\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})[,\s]+(\d{1,2}):(\d{2})\s*([AaPp])\.?[Mm]"#) else { return nil }
+        guard let re = usageResetRegex else { return nil }
         let ns = message as NSString
         guard let m = re.firstMatch(in: message, range: NSRange(location: 0, length: ns.length)) else { return nil }
         func g(_ i: Int) -> String { ns.substring(with: m.range(at: i)) }
         let month = String(g(1).prefix(3))
         let text = "\(month) \(g(2)), \(g(3)) \(g(4)):\(g(5)) \(g(6).uppercased())M"
+        formatterLock.lock(); defer { formatterLock.unlock() }
         usageResetFormatter.timeZone = TimeZone.current
         return usageResetFormatter.date(from: text)?.timeIntervalSince1970
     }

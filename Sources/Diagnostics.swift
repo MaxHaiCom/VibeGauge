@@ -10,7 +10,7 @@ enum Diagnostics {
         UsageHistory.shared.start()
 
         let t0 = Date()
-        let r = ProcessScanner.shared.scan(refreshRemote: false)
+        let r = ProcessScanner.shared.scan(refreshRemote: false, mode: .full, syncDisk: true, syncOrca: true)
         let t1 = Date()
         print(String(format: L("scan 耗时 %.0f ms", "scan: %.0f ms"), t1.timeIntervalSince(t0) * 1000))
         print(String(format: L("内存 可用%d%%  已用 %.1f/%.1f GB  swap %.2f GB  压缩 %.2f GB", "Memory free %d%%  used %.1f/%.1f GB  swap %.2f GB  compressed %.2f GB"), r.freePercentage, r.usedMemoryGB, r.totalMemoryGB, r.swapUsedGB, r.compressorGB))
@@ -52,18 +52,30 @@ enum Diagnostics {
             let profile = earlyHistory.activityProfile(for: l.name)
             let secondaryPool = l.secondaryPoolName == "三方" ? L("三方", "3P") : l.secondaryPoolName
             print("\(l.isRunning ? "●" : "○") \(l.name) [\(l.tier)] \(l.detail)" + w("5H", l.fiveHour) + w("W", l.sevenDay, profile) + w("\(secondaryPool)5H", l.secondaryFiveHour) + w("\(secondaryPool)W", l.secondarySevenDay, profile) + (l.hasQuota ? "" : "  | \(l.quotaSubtitle)"))
+            if l.accounts.count > 1 {
+                for a in l.accounts {
+                    let tag = a.isActive ? "*" : " "
+                    print("    \(tag) \(a.maskedLabel)" + w("5H", a.fiveHour) + w("W", a.sevenDay) + w("3P5H", a.secondaryFiveHour) + w("3PW", a.secondarySevenDay))
+                }
+            }
+            if l.name == "Codex", let row = l.platformDetail.rows.first(where: { $0.0.contains("Remote") || $0.0.contains("远程") }) {
+                print("    \(row.0): \(row.1)")
+            }
         }
         let rs = ProcessScanner.shared.codexRemoteStatus()
         if rs.host.isEmpty { print(L("Codex 远程：未配置", "Codex remote: off")) }   // 主机名可能是 user@公网IP，不打印
-        else { print(L("Codex 远程：已配置 · \(rs.ok ? "已连上" : "未连上") · \(rs.ageSeconds)s 前拉取", "Codex remote: configured · \(rs.ok ? "connected" : "not connected") · fetched \(rs.ageSeconds)s ago")) }
+        else {
+            let ageText = rs.ageSeconds.map { L("\($0)s 前拉取", "fetched \($0)s ago") } ?? L("尚未拉取", "not fetched yet")
+            print(L("Codex 远程：已配置 · \(rs.ok ? "已连上" : "未连上") · \(ageText)", "Codex remote: configured · \(rs.ok ? "connected" : "not connected") · \(ageText)"))
+        }
         let a = r.api
         let cov = a.coverage
         print(L("--- 记账覆盖 \(cov.proxiedCount)/\(cov.entries.count) 处走代理 ---", "--- Accounting coverage: \(cov.proxiedCount)/\(cov.entries.count) via proxy ---"))
-        for e in cov.entries { print("  \(e.proxied ? "✓" : "✗") \(e.name) → \(e.host)  (\(e.file):\(e.line))") }
+        for e in cov.entries { print("  \(e.proxied ? "✓" : "✗") \(e.name) → \(maskedHost(e.host))  (\(e.file):\(e.line))") }
         print(L("--- API 代理 --- 安装=\(a.installed) 运行=\(a.running) 端口=\(a.port) 启动后调用=\(a.callsSinceStart)", "--- API proxy --- installed=\(a.installed) running=\(a.running) port=\(a.port) calls since start=\(a.callsSinceStart)"))
         print(L("  价目表: ", "  Price table: ") + (a.hasPriceTable ? L("已配置 \(a.priceAsOf)", "configured \(a.priceAsOf)") : L("未配置（~/.config/vibegauge/prices.json）", "not configured (~/.config/vibegauge/prices.json)")))
         for p in a.providers {
-            print(L("  \(p.displayName) [\(p.host)] 今日 \(p.calls) 次 ctx \(p.ctx) cache \(p.cacheRead) out \(p.out) think \(p.think) 模型 \(p.models.joined(separator: ",")) \(p.plan) \(p.balanceText) \(p.fiveHour.map { "5H \($0.usedPct)%" } ?? "") \(p.sevenDay.map { "W \($0.usedPct)%" } ?? "") \(p.monthly.map { "M \($0.usedPct)%" } ?? "") \(p.quotaError)", "  \(p.displayName) [\(p.host)] today \(p.calls) calls ctx \(p.ctx) cache \(p.cacheRead) out \(p.out) think \(p.think) models \(p.models.joined(separator: ",")) \(p.plan) \(p.balanceText) \(p.fiveHour.map { "5H \($0.usedPct)%" } ?? "") \(p.sevenDay.map { "W \($0.usedPct)%" } ?? "") \(p.monthly.map { "M \($0.usedPct)%" } ?? "") \(p.quotaError)"))
+            print(L("  \(maskedHost(p.displayName)) [\(maskedHost(p.host))] 今日 \(p.calls) 次 ctx \(p.ctx) cache \(p.cacheRead) out \(p.out) think \(p.think) 模型 \(p.models.joined(separator: ",")) \(p.plan) \(p.balanceText) \(p.fiveHour.map { "5H \($0.usedPct)%" } ?? "") \(p.sevenDay.map { "W \($0.usedPct)%" } ?? "") \(p.monthly.map { "M \($0.usedPct)%" } ?? "") \(p.quotaError)", "  \(maskedHost(p.displayName)) [\(maskedHost(p.host))] today \(p.calls) calls ctx \(p.ctx) cache \(p.cacheRead) out \(p.out) think \(p.think) models \(p.models.joined(separator: ",")) \(p.plan) \(p.balanceText) \(p.fiveHour.map { "5H \($0.usedPct)%" } ?? "") \(p.sevenDay.map { "W \($0.usedPct)%" } ?? "") \(p.monthly.map { "M \($0.usedPct)%" } ?? "") \(p.quotaError)"))
             print(String(format: L("    延迟 p50 %@ p95 %@ 最慢 %@ · 错误 %d(%.1f%%) 429 %d · 花费 %@ · key %@", "    latency p50 %@ p95 %@ slowest %@ · errors %d (%.1f%%) 429 %d · cost %@ · keys %@"),
                          Fmt.ms(p.p50ms), Fmt.ms(p.p95ms), Fmt.ms(p.maxms), p.errors, p.errorRate, p.count429,
                          p.cost.map { String(format: "%.4f %@", $0, p.costCurrency) } ?? "—",
@@ -76,8 +88,10 @@ enum Diagnostics {
             print("  \(s.tool) \((s.cwd as NSString).lastPathComponent) \(s.usedPct.map { String(format: "%.0f%%", $0) } ?? "—") / \(s.window.map(String.init) ?? "?") · " + L("今日压缩 \(s.compactions.count) 次", "compacted \(s.compactions.count)× today"))
         }
         print("--- Token ---")
+        let todaySum = r.todayCombinedSummary
+        print(String(format: L("全 CLI 今日合计: %d 次调用  上下文 %lld  缓存读 %lld  命中 %.1f%%  输出 %lld  思考 %lld", "Combined today: %d calls  context %lld  cache read %lld  hit %.1f%%  output %lld  reasoning %lld"), todaySum.calls, todaySum.ctx, todaySum.cacheRead, todaySum.cacheHitRate, todaySum.out, todaySum.think))
         let t = r.tokens
-        print(String(format: L("今日 %d 次调用  上下文 %lld  缓存读 %lld  命中 %.1f%%  输出 %lld  思考 %lld", "Today %d calls  context %lld  cache read %lld  hit %.1f%%  output %lld  reasoning %lld"), t.todayTurns, t.todayContext, t.todayCacheRead, t.todayCacheHitRate, t.todayOutput, t.todayThinking))
+        print(String(format: L("Claude 今日 %d 次调用  上下文 %lld  缓存读 %lld  命中 %.1f%%  输出 %lld  思考 %lld", "Claude today %d calls  context %lld  cache read %lld  hit %.1f%%  output %lld  reasoning %lld"), t.todayTurns, t.todayContext, t.todayCacheRead, t.todayCacheHitRate, t.todayOutput, t.todayThinking))
         for i in t.recentInteractions {
             print(String(format: "  %@ %@  ctx %d  out %d  think %d  hit %.1f%%  [%@]", Fmt.modelDisplayName(i.model), Fmt.ago(Int(now - i.timestamp)), i.contextTokens, i.outputTokens, i.thinkingTokens, i.cacheHitRate, i.id))
         }
@@ -95,9 +109,8 @@ enum Diagnostics {
         }
 
         let t2 = Date()
-        _ = ProcessScanner.shared.scanTokens()
-        _ = ProcessScanner.shared.scanActiveLLMs()
-        print(String(format: L("二次轻量刷新耗时 %.0f ms (ticker 每秒跑的就是这个)", "Second light refresh: %.0f ms (this is what the 1s ticker runs)"), Date().timeIntervalSince(t2) * 1000))
+        _ = ProcessScanner.shared.scan(refreshRemote: false, mode: .full, syncDisk: false)
+        print(String(format: L("二次全量缓存刷新耗时 %.0f ms", "Second warm full scan: %.0f ms"), Date().timeIntervalSince(t2) * 1000))
         let historyDeadline = Date().addingTimeInterval(600)
         var timedOut = false
         var progressAt = Date.distantPast
@@ -147,10 +160,163 @@ enum Diagnostics {
         return timedOut ? 1 : 0
     }
 
-    /// 输出会被贴进公开 Issue：IPv4 留前两段，IPv6 留前两组
+    /// 输出会被贴进公开 Issue：IPv4 留前两段，IPv6 留前两组；IPv4-mapped IPv6（如 `::ffff:192.0.2.1`）单独掩码 IPv4 尾段
     static func maskedIP(_ ip: String) -> String {
-        if ip.contains(":") { return ip.split(separator: ":").prefix(2).joined(separator: ":") + ":x:x" }
-        let parts = ip.split(separator: ".")
+        let bare = ip.trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+        if bare.contains(":") {
+            if let lastColon = bare.lastIndex(of: ":"), bare[bare.index(after: lastColon)...].contains(".") {
+                let v4 = String(bare[bare.index(after: lastColon)...])
+                return "::ffff:\(maskedIP(v4))"
+            }
+            let head = bare.split(separator: ":").prefix(2).filter { !$0.contains(".") }
+            return head.joined(separator: ":") + ":x:x"
+        }
+        let parts = bare.split(separator: ".")
         return parts.count == 4 ? parts.prefix(2).joined(separator: ".") + ".x.x" : L("查不到", "Unavailable")
+    }
+
+    private static let ipv4Regex = try? NSRegularExpression(pattern: #"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"#)
+    private static let ipv6BracketRegex = try? NSRegularExpression(pattern: #"\[([0-9a-fA-F:]+)\](?::\d+)?"#)
+
+    static func maskedHost(_ host: String) -> String {
+        var out = host
+        let trimmed = host.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("["), let end = trimmed.firstIndex(of: "]") {
+            let inner = String(trimmed[trimmed.index(after: trimmed.startIndex)..<end])
+            if inner.contains(":") { return "[\(maskedIP(inner))]" }
+        }
+        if !trimmed.contains(" "), trimmed.contains(":"), isValidIP(trimmed) {
+            return maskedIP(trimmed)
+        }
+        if let re6 = ipv6BracketRegex {
+            let ns = out as NSString
+            let matches = re6.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let inner = ns.substring(with: m.range(at: 1))
+                if inner.contains(":") {
+                    let full = ns.substring(with: m.range(at: 0))
+                    out = (out as NSString).replacingOccurrences(of: full, with: "[\(maskedIP(inner))]")
+                }
+            }
+        }
+        if let re4 = ipv4Regex {
+            let ns = out as NSString
+            let matches = re4.matches(in: out, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let candidate = ns.substring(with: m.range(at: 0))
+                if isValidIP(candidate), let range = Range(m.range(at: 0), in: out) {
+                    out.replaceSubrange(range, with: maskedIP(candidate))
+                }
+            }
+            if out != host, let colon = out.range(of: #"\.x\.x:\d+$"#, options: .regularExpression),
+               out.components(separatedBy: " ").count == 1 {
+                out.replaceSubrange(colon, with: ".x.x")
+            }
+        }
+        return out
+    }
+}
+
+/// `--json`：脱敏无头 JSON 导出（schema version 1），供脚本 / 状态栏 / 自动化消费。
+enum JSONExport {
+    static func safeEpochInt(_ t: TimeInterval?) -> Int? {
+        guard let t, t.isFinite, t >= 0, t < 1e15 else { return nil }
+        return Int(t)
+    }
+
+    static func payload(report r: ScanReport, now: TimeInterval = Date().timeIntervalSince1970,
+                        history: UsageHistory.Snapshot = UsageHistory.Snapshot()) -> [String: Any] {
+        func winObj(_ w: QuotaWindow?) -> Any {
+            guard let w else { return NSNull() }
+            var d: [String: Any] = [
+                "used_pct": w.effectivePct(now: now),
+                "trust": String(describing: w.trust(now: now)),
+                "is_rolling": w.isRolling
+            ]
+            if let reset = safeEpochInt(w.resetsAt) { d["resets_at"] = reset }
+            return d
+        }
+        let subCards = r.api.providers.filter(\.isSubscription).map { APIPresenter.upstreamCard($0, api: r.api, nowTS: now) }
+        let allPlatforms = r.detectedLLMs + subCards
+        let platforms: [[String: Any]] = allPlatforms.map { l in
+            var obj: [String: Any] = [
+                "name": Diagnostics.maskedHost(l.name),
+                "running": l.isRunning,
+                "tier": l.tier,
+                "five_hour": winObj(l.fiveHour),
+                "weekly": winObj(l.sevenDay),
+                "monthly": winObj(l.monthly)
+            ]
+            if !l.secondaryPoolName.isEmpty {
+                obj["secondary_pool"] = l.secondaryPoolName
+                obj["secondary_five_hour"] = winObj(l.secondaryFiveHour)
+                obj["secondary_weekly"] = winObj(l.secondarySevenDay)
+            }
+            if l.accounts.count > 1 {
+                obj["accounts"] = l.accounts.map { a -> [String: Any] in
+                    [
+                        "label": a.maskedLabel,
+                        "active": a.isActive,
+                        "five_hour": winObj(a.fiveHour),
+                        "weekly": winObj(a.sevenDay),
+                        "secondary_five_hour": winObj(a.secondaryFiveHour),
+                        "secondary_weekly": winObj(a.secondarySevenDay)
+                    ]
+                }
+            }
+            return obj
+        }
+        let advice = QuotaAdvisor.advise(platforms: allPlatforms, now: now, history: history)
+        var recObj: [String: Any] = [:]
+        if let rec = advice.recommended {
+            recObj["platform"] = Diagnostics.maskedHost(rec.platform)
+            recObj["headroom_pct"] = rec.headroomPct
+            recObj["basis"] = rec.basis
+        }
+        if let next = advice.nextReset, let resetAt = safeEpochInt(next.resetsAt) {
+            recObj["next_reset_platform"] = Diagnostics.maskedHost(next.platform)
+            recObj["next_reset_pool"] = next.pool
+            recObj["next_reset_at"] = resetAt
+        }
+        return [
+            "schema_version": 1,
+            "generated_at": safeEpochInt(now) ?? 0,
+            "memory": [
+                "free_pct": r.memoryFreeValid ? r.freePercentage : -1,
+                "valid": r.memoryFreeValid,
+                "used_gb": (r.usedMemoryGB * 10).rounded() / 10,
+                "total_gb": (r.totalMemoryGB * 10).rounded() / 10,
+                "compressed_gb": (r.compressorGB * 100).rounded() / 100,
+                "swap_gb": (r.swapUsedGB * 100).rounded() / 100,
+                "pressure": r.aiMemory.pressure.rawValue
+            ],
+            "disk": [
+                "free_gb": (r.diskFreeGB * 10).rounded() / 10,
+                "total_gb": (r.diskTotalGB * 10).rounded() / 10,
+                "ai_dirs_gb": (r.diskTotalAIGB * 100).rounded() / 100,
+                "reclaimable_mb": Int(r.purgeableMB.rounded())
+            ],
+            "ai_memory": [
+                "pressure": r.aiMemory.pressure.rawValue,
+                "sessions": r.aiMemory.sessions.count,
+                "duplicate_tools": r.aiMemory.mcpDuplicates.count
+            ],
+            "platforms": platforms,
+            "sessions": r.sessions.count,
+            "pending_count": r.pending.count,
+            "recommendation": recObj
+        ]
+    }
+
+    static func run() -> Int32 {
+        let report = ProcessScanner.shared.scan(refreshRemote: false, mode: .full, syncDisk: true, syncOrca: true)
+        let hist = UsageHistory.shared.cachedSnapshotFromDisk()
+        let obj = payload(report: report, history: hist)
+        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) else {
+            return 1
+        }
+        FileHandle.standardOutput.write(data)
+        FileHandle.standardOutput.write(Data("\n".utf8))
+        return 0
     }
 }

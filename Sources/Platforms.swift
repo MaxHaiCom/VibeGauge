@@ -20,10 +20,28 @@ extension ProcessScanner {
         return infos
     }
 
-    func claudeDetail(_ c: SessionCounts) -> PlatformDetail {
+    func claudeDetail(_ c: SessionCounts, quotaSourcePath: String = "") -> PlatformDetail {
         var d = PlatformDetail()
-        d.sourceFiles = ["~/.claude.json", "~/.config/vibegauge/claude-usage.json", "~/.claude/projects/*.jsonl"]
-        if let oa = readJSON("\(home)/.claude.json")?["oauthAccount"] as? [String: Any] {
+        let acct = activeClaudeAccountJSON()
+        var sources: [String] = []
+        if let src = acct?.sourcePath {
+            sources.append(src.replacingOccurrences(of: home, with: "~"))
+        } else {
+            sources.append("~/.claude.json")
+        }
+        if !quotaSourcePath.isEmpty {
+            sources.append(quotaSourcePath.replacingOccurrences(of: home, with: "~"))
+        } else {
+            sources.append("~/.config/vibegauge/claude-usage.json")
+        }
+        let dirs = Self.claudeConfigDirs(home: home, env: env)
+        if let firstActive = dirs.first(where: { FileManager.default.fileExists(atPath: "\($0)/projects") }) {
+            sources.append("\(firstActive.replacingOccurrences(of: home, with: "~"))/projects/*.jsonl")
+        } else {
+            sources.append("~/.claude/projects/*.jsonl")
+        }
+        d.sourceFiles = sources
+        if let oa = acct?.oauth {
             if let v = oa["organizationRateLimitTier"] as? String { d.rows.append((L("限速档位字段", "Rate-limit tier field"), v)) }
             if let v = oa["organizationType"] as? String { d.rows.append((L("组织类型", "Organization type"), v)) }
             if let v = oa["billingType"] as? String { d.rows.append((L("计费方式", "Billing type"), v)) }
@@ -48,28 +66,51 @@ extension ProcessScanner {
     func codexDetail(_ c: SessionCounts, snapshot: CodexSnapshot, buckets: [String: CodexBucket]) -> PlatformDetail {
         var d = PlatformDetail()
         d.sourceFiles = ["~/.codex/auth.json", "~/.codex/sessions/*/*.jsonl"]
-        if let auth = readJSON("\(home)/.codex/auth.json"),
-           let idTok = (auth["tokens"] as? [String: Any])?["id_token"] as? String {
-            let segs = idTok.split(separator: ".")
-            if segs.count >= 2 {
-                var payload = String(segs[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-                let rem = payload.count % 4
-                if rem > 0 { payload += String(repeating: "=", count: 4 - rem) }
-                if let data = Data(base64Encoded: payload),
-                   let p = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let a = p["https://api.openai.com/auth"] as? [String: Any] {
-                    if let v = a["chatgpt_plan_type"] as? String { d.rows.append((L("套餐字段", "Plan field"), v)) }
-                    if let v = a["chatgpt_subscription_active_until"] as? String, let t = Fmt.parseISODate(v) {
-                        let left = Int((t - Date().timeIntervalSince1970) / 86400)
-                        d.rows.append((L("订阅有效期至", "Subscription active until"), L("\(Fmt.dateText(t))（还剩 \(left) 天）", "\(Fmt.dateText(t)) (\(left)d left)")))
+        if snapshot.usedOrca {
+            d.sourceFiles.append("Orca (read-only)")
+        }
+        let effectivePlan = !snapshot.plan.isEmpty ? snapshot.plan : codexAuthPlanType()
+        if !effectivePlan.isEmpty {
+            d.rows.append((L("本机套餐字段", "Local plan field"), ProcessScanner.codexPlanLabel(effectivePlan)))
+        }
+        if let auth = readJSON("\(home)/.codex/auth.json") {
+            if let idTok = (auth["tokens"] as? [String: Any])?["id_token"] as? String {
+                let segs = idTok.split(separator: ".")
+                if segs.count >= 2 {
+                    var payload = String(segs[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                    let rem = payload.count % 4
+                    if rem > 0 { payload += String(repeating: "=", count: 4 - rem) }
+                    if let data = Data(base64Encoded: payload),
+                       let p = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let a = p["https://api.openai.com/auth"] as? [String: Any] {
+                        if let v = a["chatgpt_subscription_active_until"] as? String, let t = Fmt.parseISODate(v) {
+                            let left = Int((t - Date().timeIntervalSince1970) / 86400)
+                            let text = left >= 0
+                                ? L("\(Fmt.dateText(t))（还剩 \(left) 天）", "\(Fmt.dateText(t)) (\(left)d left)")
+                                : L("\(Fmt.dateText(t))（令牌快照较旧）", "\(Fmt.dateText(t)) (older token snapshot)")
+                            d.rows.append((L("订阅有效期至", "Subscription active until"), text))
+                        }
                     }
                 }
             }
             if let mode = auth["auth_mode"] as? String { d.rows.append((L("鉴权方式", "Auth method"), mode)) }
         }
-        if !codexRemoteHost.isEmpty {
+        let rHost = effectiveCodexRemoteHost
+        if !rHost.isEmpty {
             remoteLock.lock(); let ok = remoteCodex.ok; let at = remoteCodex.at; remoteLock.unlock()
-            d.rows.append((L("远程合并主机", "Remote merge host"), "\(codexRemoteHost) · " + (ok ? L("已连上（\(Fmt.agoShort(Int(Date().timeIntervalSince1970 - at))) 拉取）", "connected (fetched \(Fmt.agoShort(Int(Date().timeIntervalSince1970 - at))))") : L("未连上", "not connected"))))
+            if snapshot.remoteMismatch {
+                let rLabel = ProcessScanner.codexPlanLabel(snapshot.remotePlan)
+                let lLabel = ProcessScanner.codexPlanLabel(effectivePlan)
+                d.rows.append((L("远程主机 (\(rHost))", "Remote host (\(rHost))"),
+                               L("远程为 \(rLabel)，已与本机 \(lLabel) 隔离", "Remote is \(rLabel); isolated from local \(lLabel)")))
+                if let rp = snapshot.remotePrimary {
+                    let prefix = "\(rHost) (\(rLabel))"
+                    if let w = rp.weekly { d.extraPools.append(("\(prefix) \(L("周", "weekly"))", w)) }
+                    if let fh = rp.fiveHour { d.extraPools.append(("\(prefix) 5H", fh)) }
+                }
+            } else {
+                d.rows.append((L("远程合并主机", "Remote merge host"), "\(rHost) · " + (ok ? L("已连上（\(Fmt.agoShort(Int(Date().timeIntervalSince1970 - at))) 拉取）", "connected (fetched \(Fmt.agoShort(Int(Date().timeIntervalSince1970 - at))))") : L("未连上", "not connected"))))
+            }
         }
         for (id, b) in buckets.sorted(by: { $0.key < $1.key }) where id != "codex" {
             let label = b.name.isEmpty ? id : b.name
@@ -80,9 +121,16 @@ extension ProcessScanner {
         return d
     }
 
-    func geminiDetail(_ c: SessionCounts) -> PlatformDetail {
+    func geminiDetail(_ c: SessionCounts, accounts: [AccountQuota] = []) -> PlatformDetail {
         var d = PlatformDetail()
         d.sourceFiles = ["~/.gemini/antigravity-cli/", "~/.config/vibegauge/agy-quota.json"]
+        if !accounts.isEmpty {
+            d.sourceFiles.append("~/Library/Application Support/orca/orca-usage-readings.json")
+            d.rows.append((L("Orca 已验证账号", "Orca verified accounts"), L("\(accounts.count) 个", "\(accounts.count)")))
+            if let active = accounts.first(where: \.isActive) {
+                d.rows.append((L("当前活跃账号", "Active account"), active.label))
+            }
+        }
         if let st = readJSON("\(home)/.gemini/antigravity-cli/settings.json"), let m = st["model"] as? String {
             d.rows.append((L("默认模型", "Default model"), m))
         }
@@ -110,14 +158,15 @@ extension ProcessScanner {
         return d
     }
 
-    func detectAllLLMRuntimes(_ c: SessionCounts) -> [DetectedLLMRuntime] {
+    func detectAllLLMRuntimes(_ c: SessionCounts, includeDetails: Bool = true,
+                              claudeLinked: Bool? = nil, agyLinked: Bool? = nil) -> [DetectedLLMRuntime] {
         var list: [DetectedLLMRuntime] = []
         let fm = FileManager.default
 
         // Claude
-        if c.claude > 0 || fm.fileExists(atPath: "\(home)/.claude.json") {
+        if c.claude > 0 || fm.fileExists(atPath: "\(home)/.claude.json") || !Self.claudeConfigDirs(home: home, env: env).isEmpty {
             let q = readClaudeQuota()
-            let linked = StatuslineBridge.shared.isConnected(.claude)
+            let linked = claudeLinked ?? StatuslineBridge.shared.isConnected(.claude)
             list.append(DetectedLLMRuntime(
                 name: "Claude", isRunning: c.claude > 0, tier: getClaudeTier(), detail: L("\(c.claude) 会话", "\(c.claude) sessions"),
                 fiveHour: q.fiveHour, sevenDay: q.sevenDay,
@@ -126,43 +175,46 @@ extension ProcessScanner {
                 quotaSubtitle: linked ? L("Anthropic · 已连接，在 Claude Code 里发一条消息后显示", "Anthropic · connected, send a message in Claude Code")
                                       : L("Anthropic · 额度还没连接", "Anthropic · quota not connected"),
                 connectTool: linked ? "" : "claude",
-                platformDetail: claudeDetail(c)
+                platformDetail: includeDetails ? claudeDetail(c, quotaSourcePath: q.sourcePath) : PlatformDetail()
             ))
         }
 
-        // Codex（本机 + 远程合并；只显示主桶 codex）
+        // Codex（本机 + Orca 补全 + 同套餐远程合并；跨套餐自动隔离）
         if c.codex > 0 || fm.fileExists(atPath: "\(home)/.codex/auth.json") {
             let q = codexSnapshot()
-            var allBuckets = readLocalCodex().buckets
-            remoteLock.lock(); let rb = remoteCodex.parsed.buckets; remoteLock.unlock()
-            for (k, v) in rb where v.captured > (allBuckets[k]?.captured ?? -1) { allBuckets[k] = v }
-            let hasRemote = !codexRemoteHost.isEmpty
+            let hasRemote = !effectiveCodexRemoteHost.isEmpty
             list.append(DetectedLLMRuntime(
                 name: "Codex",
                 isRunning: c.codex > 0,
                 tier: getCodexTier(sessionPlan: q.plan),
                 detail: L("\(c.codex) 会话", "\(c.codex) sessions"),
                 fiveHour: q.primary?.fiveHour, sevenDay: q.primary?.weekly,
-                quotaSubtitle: (hasRemote && !q.remoteOK) ? L("OpenAI · 无额度数据 (\(codexRemoteHost) 未连上)", "OpenAI · no quota data (\(codexRemoteHost) not connected)") : L("OpenAI · 无额度数据 (近两日无 session)", "OpenAI · no quota data (no session in the last 2 days)"),
-                platformDetail: codexDetail(c, snapshot: q, buckets: allBuckets)
+                quotaSubtitle: (hasRemote && !q.remoteOK) ? L("OpenAI · 无额度数据 (远程主机未连上)", "OpenAI · no quota data (remote host not connected)") : L("OpenAI · 无额度数据 (近两日无 session)", "OpenAI · no quota data (no session in the last 2 days)"),
+                platformDetail: includeDetails ? codexDetail(c, snapshot: q, buckets: q.buckets) : PlatformDetail()
             ))
         }
 
-        // Gemini / Antigravity（双池，独占整行）
+        // Gemini / Antigravity（双池 + Orca 多账号，独占整行）
         if c.agy > 0 || fm.fileExists(atPath: "\(home)/.gemini/antigravity-cli") {
-            let q = readGeminiQuota()
-            let linked = StatuslineBridge.shared.isConnected(.agy)
+            let q = readAntigravityQuotaWithAccounts()
+            let linked = agyLinked ?? StatuslineBridge.shared.isConnected(.agy)
             let hasAny = q.native5h != nil || q.nativeW != nil || q.tp5h != nil || q.tpW != nil
-            list.append(DetectedLLMRuntime(
-                name: "Gemini", isRunning: c.agy > 0, tier: getGeminiTier(hasQuota: hasAny), detail: L("\(c.agy) 会话", "\(c.agy) sessions"),
+            let tierText = q.accounts.count > 1
+                ? L("\(q.accounts.count) 账号", "\(q.accounts.count) accounts")
+                : getGeminiTier(hasQuota: hasAny)
+            var card = DetectedLLMRuntime(
+                name: "Gemini", isRunning: c.agy > 0, tier: tierText, detail: L("\(c.agy) 会话", "\(c.agy) sessions"),
                 fiveHour: q.native5h, sevenDay: q.nativeW,
                 secondaryPoolName: "三方", secondaryFiveHour: q.tp5h, secondarySevenDay: q.tpW,
                 isFullWidth: hasAny,
                 quotaSubtitle: linked ? L("Antigravity · 已连接，在 agy 里发一条消息后显示", "Antigravity · connected, send a message in agy")
                                       : L("Antigravity · 额度还没连接", "Antigravity · quota not connected"),
                 connectTool: linked ? "" : "agy",
-                platformDetail: geminiDetail(c)
-            ))
+                platformDetail: includeDetails ? geminiDetail(c, accounts: q.accounts) : PlatformDetail()
+            )
+            card.accounts = q.accounts
+            card.activeAccountLabel = q.activeLabel
+            list.append(card)
         }
 
         // Kimi Code：官方本机服务（kimi web）的用量接口，5h / 周 / 月都是官方回报
@@ -187,7 +239,7 @@ extension ProcessScanner {
                 name: "Grok", isRunning: c.grok > 0, tier: tier, detail: L("\(c.grok) 会话", "\(c.grok) sessions"),
                 sevenDay: q.weekly,
                 quotaSubtitle: L("xAI · 无额度数据 (grok 未跑过)", "xAI · no quota data (grok has not run)"),
-                platformDetail: grokDetail(c)
+                platformDetail: includeDetails ? grokDetail(c) : PlatformDetail()
             ))
         }
 
@@ -257,6 +309,7 @@ extension ProcessScanner {
 
     func probeLocalJSON(_ urlString: String, headers: [String: String] = [:]) -> Any? {
         let now = Date().timeIntervalSince1970
+        localProbeCache = localProbeCache.filter { now - $0.value.at < 60 }
         if let c = localProbeCache[urlString], now - c.at < 10 { return c.json }
         final class Box { let lock = NSLock(); var json: Any? }
         let box = Box()

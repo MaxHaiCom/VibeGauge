@@ -200,18 +200,27 @@ public final class OfficialQuota {
     }
 
     public func register(host: String, key: String) throws {
+        guard Self.providers.contains(where: { $0.host == host }) else {
+            throw NSError(domain: "VibeGauge", code: 11, userInfo: [NSLocalizedDescriptionKey: L("不支持该厂商域名", "Unsupported provider host")])
+        }
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard key.count >= 16, !key.contains(where: \.isWhitespace) else {
             throw NSError(domain: "VibeGauge", code: 10, userInfo: [NSLocalizedDescriptionKey: L("这不像一个 API key（太短或含空格）", "That doesn't look like an API key (too short or contains spaces)")])
         }
         let account = "\(host)#\(Self.fingerprint(key))"
         let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: Self.service, kSecAttrAccount as String: account]
-        SecItemDelete(base as CFDictionary)
-        var add = base
-        add[kSecValueData as String] = Data(key.utf8)
-        add[kSecAttrLabel as String] = "VibeGauge usage key (\(host))"
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let st = SecItemAdd(add as CFDictionary, nil)
+        let attrsToUpdate: [String: Any] = [
+            kSecValueData as String: Data(key.utf8),
+            kSecAttrLabel as String: "VibeGauge usage key (\(host))"
+        ]
+        var st = SecItemUpdate(base as CFDictionary, attrsToUpdate as CFDictionary)
+        if st == errSecItemNotFound {
+            var add = base
+            add[kSecValueData as String] = Data(key.utf8)
+            add[kSecAttrLabel as String] = "VibeGauge usage key (\(host))"
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            st = SecItemAdd(add as CFDictionary, nil)
+        }
         guard st == errSecSuccess else {
             throw NSError(domain: "VibeGauge", code: Int(st), userInfo: [NSLocalizedDescriptionKey: L("写入钥匙串失败（\(st)）", "Couldn't save to Keychain (\(st))")])
         }
@@ -253,7 +262,8 @@ public final class OfficialQuota {
         let st = SecItemCopyMatching(q as CFDictionary, &out)
         lock.lock(); defer { lock.unlock() }
         guard st == errSecSuccess, let d = out as? Data, let k = String(data: d, encoding: .utf8) else {
-            if st == errSecAuthFailed || st == errSecUserCanceled || st == errSecInteractionNotAllowed { denied.insert(account) }
+            // 仅用户主动取消/认证失败才本次运行不再询问；errSecInteractionNotAllowed（钥匙串暂锁）允许后续重试
+            if st == errSecAuthFailed || st == errSecUserCanceled { denied.insert(account) }
             return nil
         }
         keyCache[account] = k
@@ -283,13 +293,28 @@ public final class OfficialQuota {
 
     // MARK: B. 官方 CLI
 
+    /// 按语义化数字版本倒排（避免 `"v9.0"` 字典序排在 `"v22.0"` 前）
+    static func sortedNvmVersions(_ names: [String]) -> [String] {
+        names.filter { $0.range(of: #"^v[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil }
+            .sorted { a, b in
+                let pa = a.dropFirst().split(separator: ".").compactMap { Int($0) }
+                let pb = b.dropFirst().split(separator: ".").compactMap { Int($0) }
+                for i in 0..<max(pa.count, pb.count) {
+                    let x = i < pa.count ? pa[i] : 0
+                    let y = i < pb.count ? pb[i] : 0
+                    if x != y { return x > y }
+                }
+                return a > b
+            }
+    }
+
     static var searchDirs: [String] {
         let h = FileManager.default.homeDirectoryForCurrentUser.path
         var dirs = ["\(h)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "\(h)/.npm-global/bin", "\(h)/.volta/bin", "\(h)/.bun/bin"]
         let nvm = "\(h)/.nvm/versions/node"
-        // 只认 v1.2.3 这种版本目录名
-        for v in ((try? FileManager.default.contentsOfDirectory(atPath: nvm)) ?? []).sorted().reversed()
-            where v.range(of: #"^v[0-9]+(\.[0-9]+)*$"#, options: .regularExpression) != nil { dirs.append("\(nvm)/\(v)/bin") }
+        for v in sortedNvmVersions((try? FileManager.default.contentsOfDirectory(atPath: nvm)) ?? []) {
+            dirs.append("\(nvm)/\(v)/bin")
+        }
         return dirs
     }
 
@@ -301,11 +326,18 @@ public final class OfficialQuota {
         guard let bin = Self.binary(c.bin) else { return .notInstalled }
         let now = Date().timeIntervalSince1970
         let res = Self.run(bin, c.args, stdin: nil, timeout: 25)
-        if res.timedOut { return .notConnected(L("读取超时", "Timed out")) }
+        lock.lock()
+        let prev = cli[c]
+        lock.unlock()
+        if res.timedOut {
+            // 宽限 30 分钟：单次超时保留上次有效额度，不让订阅卡真值闪断清空
+            if case let .connected(oldQ, oldAt) = prev, now - oldAt < 1800 { return .connected(oldQ, at: oldAt) }
+            return .notConnected(L("读取超时", "Timed out"))
+        }
         if res.status == 0, let j = Self.firstJSONObject(res.out), let q = OfficialCLI.parse(c, j, capturedAt: now) {
             return .connected(q, at: now)
         }
-        // 没登录 / 令牌过期 / 其他报错：给一行原因，不贴整段输出。arkcli 把错误也写成 JSON：{ok:false, error:{message}} 或 items[].error
+        // 没登录 / 令牌过期 / 其他报错：先脱敏再给一行原因，不贴整段输出
         let j = Self.firstJSONObject(res.out) as? [String: Any]
         let jsonErr = ((j?["error"] as? [String: Any])?["message"] as? String)
             ?? ((j?["items"] as? [[String: Any]])?.compactMap { $0["error"] as? String }.first)
@@ -315,7 +347,8 @@ public final class OfficialQuota {
         if ["login", "auth", "token", "credential", "登录", "unauthorized", "expired"].contains(where: lower.contains) {
             return .notConnected(L("需要登录", "Sign-in required"))
         }
-        return .notConnected(line.isEmpty ? L("读取失败（退出码 \(res.status)）", "Failed (exit \(res.status))") : String(line.prefix(80)))
+        if case let .connected(oldQ, oldAt) = prev, now - oldAt < 1800 { return .connected(oldQ, at: oldAt) }
+        return .notConnected(line.isEmpty ? L("读取失败（退出码 \(res.status)）", "Failed (exit \(res.status))") : String(ProcessScanner.redactCommand(line).prefix(80)))
     }
 
     /// 单引号包住整段，里面的单引号拆成 '\'' ：目录名里的 $() / 反引号 / 引号都不会被 shell 解释
@@ -347,20 +380,48 @@ public final class OfficialQuota {
         let script = Self.connectScript(c, needsInstall: Self.binary(c.bin) == nil)
         do {
             try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir)
             try? FileManager.default.removeItem(atPath: path)
             guard FileManager.default.createFile(atPath: path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o700]) else { return }
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
             lock.lock(); fastUntil = Date().timeIntervalSince1970 + 600; lastRun = 0; lock.unlock()
-        } catch {}
+        } catch {
+            NSLog("VibeGauge connect script error: \(error.localizedDescription)")
+        }
     }
 
     // MARK: 工具
 
     static func firstJSONObject(_ d: Data) -> Any? {
         if let j = try? JSONSerialization.jsonObject(with: d) { return j }
-        // 前面混了提示行（更新提醒等）：从第一个 { 开始再试
-        guard let i = d.firstIndex(of: UInt8(ascii: "{")) else { return nil }
-        return try? JSONSerialization.jsonObject(with: d[i...])
+        // 前后混了提示行：逐个尝试行首 `{` 并提取大括号平衡的顶层 JSON 对象
+        var idx = d.startIndex
+        while idx < d.endIndex {
+            guard let brace = d[idx...].firstIndex(of: UInt8(ascii: "{")) else { break }
+            if let j = try? JSONSerialization.jsonObject(with: d[brace...]) { return j }
+            var depth = 0, inStr = false, escape = false
+            var endIdx: Data.Index?
+            var p = brace
+            while p < d.endIndex {
+                let b = d[p]
+                if inStr {
+                    if escape { escape = false }
+                    else if b == UInt8(ascii: "\\") { escape = true }
+                    else if b == UInt8(ascii: "\"") { inStr = false }
+                } else {
+                    if b == UInt8(ascii: "\"") { inStr = true }
+                    else if b == UInt8(ascii: "{") { depth += 1 }
+                    else if b == UInt8(ascii: "}") {
+                        depth -= 1
+                        if depth == 0 { endIdx = d.index(after: p); break }
+                    }
+                }
+                p = d.index(after: p)
+            }
+            if let endIdx, let j = try? JSONSerialization.jsonObject(with: d[brace..<endIdx]) { return j }
+            idx = d.index(after: brace)
+        }
+        return nil
     }
 
     static func run(_ exe: String, _ args: [String], stdin: Data?, timeout: TimeInterval) -> (status: Int32, out: Data, err: Data, timedOut: Bool) {
@@ -375,18 +436,19 @@ public final class OfficialQuota {
         p.standardOutput = outPipe
         p.standardError = errPipe
         p.standardInput = inPipe
-        // 输出随到随收（不阻塞读）；超时以「进程退出」为准 —— 管道 EOF 不等于进程结束，后代进程也可能一直占着管道
+        let maxBytes = 2 << 20
+        // 输出随到随收（限 ≤2 MiB 防异常子进程爆内存）；超时按进程退出计时并终止子进程
         final class Box { let lock = NSLock(); var out = Data(); var err = Data() }
         let box = Box()
         outPipe.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
-            if d.isEmpty { h.readabilityHandler = nil; return }      // EOF：不摘掉会空转
-            box.lock.lock(); box.out.append(d); box.lock.unlock()
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            box.lock.lock(); if box.out.count < maxBytes { box.out.append(d.prefix(maxBytes - box.out.count)) }; box.lock.unlock()
         }
         errPipe.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
-            if d.isEmpty { h.readabilityHandler = nil; return }      // EOF：不摘掉会空转
-            box.lock.lock(); box.err.append(d); box.lock.unlock()
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            box.lock.lock(); if box.err.count < maxBytes { box.err.append(d.prefix(maxBytes - box.err.count)) }; box.lock.unlock()
         }
         let exited = DispatchSemaphore(value: 0)
         p.terminationHandler = { _ in exited.signal() }
@@ -405,8 +467,7 @@ public final class OfficialQuota {
                 _ = exited.wait(timeout: .now() + 2)
             }
         }
-        // ponytail: 退出后再给 0.2 秒收尾输出；后代进程若还占着管道，多出的输出不要了
-        Thread.sleep(forTimeInterval: 0.2)
+        Thread.sleep(forTimeInterval: 0.05)
         outPipe.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
         box.lock.lock(); defer { box.lock.unlock() }

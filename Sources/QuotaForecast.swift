@@ -163,27 +163,32 @@ public struct QuotaWindow: Equatable {
     /// 窗口刚开头样本不够、没窗口长度、已过重置、已经打满 → 一律不推算。
     public func burn(now: TimeInterval = Date().timeIntervalSince1970, profile: ActivityProfile? = nil,
                      timeZone: TimeZone = .current) -> Burn? {
-        guard windowSeconds > 0, !isRolling, let reset = resetsAt else { return nil }   // 滚动窗口没有终点可推
+        guard windowSeconds > 0, !isRolling, let reset = resetsAt, reset.isFinite else { return nil }   // 滚动窗口没有终点可推
         // 旧数据 / 已过重置点：拿它推未来会误导（界面和提醒都不给预测）
         let t = trust(now: now)
         guard t != .stale && t != .awaiting else { return nil }
         let remaining = reset - now
-        guard remaining > 0 else { return nil }                       // 已过重置点，旧值作废
-        let elapsed = windowSeconds - remaining
+        // 防止异常超大 resetsAt（如毫秒时间戳）导致 activeDays 死循环或 Int 溢出崩溃
+        let maxRemaining = max(windowSeconds * 1.2, 35 * 86400)
+        guard remaining > 0, remaining <= maxRemaining else { return nil }
+        let elapsed = max(0, windowSeconds - remaining)
         let pct = Double(effectivePct(now: now))
         guard pct < 100 else { return nil }                           // 已经打满了就没什么可推算的
 
         if windowSeconds >= 86400, let profile {
-            let doneDays = profile.activeDays(from: reset - windowSeconds, to: now, timeZone: timeZone)
-            let leftDays = profile.activeDays(from: now, to: reset, timeZone: timeZone)
+            let cycleStart = reset - windowSeconds
+            let doneDays = max(0, profile.activeDays(from: cycleStart, to: now, timeZone: timeZone))
+            let leftDays = max(0, profile.activeDays(from: now, to: reset, timeZone: timeZone))
+            // 按本周期实际活跃天（而非固定 7.0）折算先验，修复秋季夏令时回拨周 pct=0 假告警
+            let cycleActiveDays = max(1.0, profile.activeDays(from: cycleStart, to: reset, timeZone: timeZone))
             let perDay: Double
             if let last = lastCyclePct {
-                perDay = (pct + Double(last) / (windowSeconds / 86400)) / (doneDays + 1)
+                perDay = (pct + Double(last) / cycleActiveDays) / (doneDays + 1)
             } else {
                 guard doneDays >= 0.25, pct > 0 else { return nil }  // 不到 1/4 个活跃天，一小时的猛用会被外推成几倍
                 perDay = pct / doneDays
             }
-            let projected = pct + perDay * leftDays
+            let projected = max(0, min(9999, pct + perDay * leftDays))
             let exhaust = projected >= 100 && perDay > 0
                 ? profile.exhaustTime(from: now, limit: reset, need: 100 - pct, perDay: perDay, timeZone: timeZone) : nil
             let basis = lastCyclePct.map { L("作息 · 上周期 \($0)%", "pattern · last \($0)%") } ?? L("按作息", "pattern")
@@ -202,7 +207,7 @@ public struct QuotaWindow: Equatable {
             perHour = pct / (elapsed / 3600)
             basis = L("本窗口均", "window average")
         }
-        let projected = pct + perHour * (remaining / 3600)
+        let projected = max(0, min(9999, pct + perHour * (remaining / 3600)))
         let exhaust: TimeInterval? = projected >= 100 && perHour > 0 ? now + (100 - pct) / perHour * 3600 : nil
         return Burn(pctPerHour: perHour, projectedAtReset: Int(projected.rounded()), exhaustAt: exhaust, basis: basis, isRecent: recent)
     }
@@ -216,19 +221,26 @@ public struct ForecastCandidate: Equatable {
     public let body: String
     public let exhaustAt: TimeInterval
 
+    /// 量化重置时刻到 300s 桶，防止数据源（如 agy 按 now + remaining 计算）每次漂移几秒打碎采样或重复报警。
+    public static func resetBucket(_ reset: TimeInterval) -> Int {
+        guard reset.isFinite, abs(reset) < 1e15 else { return 0 }
+        return Int((reset / 300).rounded()) * 300
+    }
+
     /// id = 稳定身份（卡片 ID + 固定池名，不随界面语言、显示名变）；platform / pool 只用于文案
     public static func find(in windows: [(id: String, platform: String, pool: String, window: QuotaWindow?, profile: ActivityProfile?)],
                             now: TimeInterval) -> [ForecastCandidate] {
         windows.compactMap { item in
-            guard let w = item.window, w.trust(now: now) == .reported, w.effectivePct(now: now) < 100,
+            guard let w = item.window, w.trust(now: now) == .reported,
+                  let pct = Optional(w.effectivePct(now: now)), pct > 0, pct < 100,
                   let reset = w.resetsAt, reset.isFinite, abs(reset) < 1e15, let b = w.burn(now: now, profile: item.profile),
                   let at = b.exhaustAt, at < reset,
                   let eta = Fmt.countdown(to: at, now: now), let left = Fmt.countdown(to: reset, now: now) else { return nil }
             return ForecastCandidate(
-                key: "forecast:\(item.id)@\(Int(reset))",
+                key: "forecast:\(item.id)@\(resetBucket(reset))",
                 title: L("📈 预计打满 · \(item.platform) \(item.pool)", "📈 Projected to run out · \(item.platform) \(item.pool)"),
-                body: L("已用 \(w.effectivePct(now: now))%，照目前节奏（\(b.basis)）约 \(eta) 后打满，离重置还有 \(left)。这是预计，不是已经用完。",
-                        "\(w.effectivePct(now: now))% used; at the current pace (\(b.basis)) it runs out in about \(eta), with \(left) left until the reset. This is a projection."),
+                body: L("已用 \(pct)%，照目前节奏（\(b.basis)）约 \(eta) 后打满，离重置还有 \(left)。这是预计，不是已经用完。",
+                        "\(pct)% used; at the current pace (\(b.basis)) it runs out in about \(eta), with \(left) left until the reset. This is a projection."),
                 exhaustAt: at)
         }
     }
@@ -274,11 +286,14 @@ extension ProcessScanner {
     static func finishedCycle(_ samples: [String: [(t: TimeInterval, pct: Int)]], rawKey: String,
                               now: TimeInterval) -> (reset: TimeInterval, pct: Int)? {
         samples.compactMap { k, arr -> (reset: TimeInterval, pct: Int)? in
-            guard k.hasPrefix(rawKey + "@"), let r = Double(k.dropFirst(rawKey.count + 1)), r <= now,
-                  let last = arr.last(where: { $0.t < r }) else { return nil }
+            // 键中的重置点按 300s 桶量化，延后 180s（半桶 + 30s 缓冲）再判定旧周期已过，避免提前归档
+            guard k.hasPrefix(rawKey + "@"), let r = Double(k.dropFirst(rawKey.count + 1)), r + 180 <= now else { return nil }
+            let last = arr.last(where: { $0.t < r })
+                ?? arr.last(where: { $0.t >= r && $0.t < r + 150 && $0.pct > 0 })
+            guard let last else { return nil }
             // 最后一次观测离重置太远 → 那只是「当时用到多少」，不是终值（当先验会系统性偏低）
-            let maxGap: TimeInterval = rawKey.hasSuffix("5h") ? 1800 : 12 * 3600
-            guard r - last.t <= maxGap else { return nil }
+            let maxGap: TimeInterval = rawKey.hasSuffix("|5h") ? 1800 : (rawKey.hasSuffix("|m") ? 24 * 3600 : 12 * 3600)
+            guard abs(r - last.t) <= maxGap else { return nil }
             return (r, last.pct)
         }.max { $0.reset < $1.reset }
     }
@@ -299,15 +314,15 @@ extension ProcessScanner {
     }
 
     /// 记一笔样本，并把"近期速度"与"上周期终值"回填进窗口。lookback 内取最老的一个样本做两点差。
+    /// 调用方（`withQuotaSamples` / `scanAPI`）已在循环前统一执行 `loadSamples` 与 `archiveFinals`。
     func sampleAndFill(_ w: inout QuotaWindow, key rawKey: String, now: TimeInterval) {
         guard !w.isRolling else { return }        // 「重置点」随每笔请求变，按它分键只会堆垃圾样本
         guard let reset = w.resetsAt, reset.isFinite, abs(reset) < 1e15 else { return }   // 离谱的时间戳转 Int 会崩
         loadSamples()
-        let key = "\(rawKey)@\(Int(reset))"
-        Self.archiveFinals(&qsamples, now: now)
+        let key = "\(rawKey)@\(ForecastCandidate.resetBucket(reset))"
         let finalKey = "final2|\(rawKey)"
         // 只认紧挨着的几个周期：App 停了一个月再开，一个月前的终值没有参考价值
-        if let f = qsamples[finalKey]?.last, f.t < reset, f.t > reset - 3 * w.windowSeconds { w.lastCyclePct = f.pct }
+        if let f = qsamples[finalKey]?.last, f.t < reset, f.t > reset - 3 * max(w.windowSeconds, 3600) { w.lastCyclePct = f.pct }
         var arr = qsamples[key] ?? []
         // 样本时间 = 厂商数据自己的采集时间：同一份旧观测不能按扫描时间一遍遍记成「新样本」
         let observed = min(now, w.capturedAt ?? now)
@@ -333,6 +348,7 @@ extension ProcessScanner {
     func sampleLLMQuotas(_ llm: inout DetectedLLMRuntime, now: TimeInterval) {
         if llm.fiveHour != nil { sampleAndFill(&llm.fiveHour!, key: "\(llm.name)|5h", now: now) }
         if llm.sevenDay != nil { sampleAndFill(&llm.sevenDay!, key: "\(llm.name)|w", now: now) }
+        if llm.monthly != nil { sampleAndFill(&llm.monthly!, key: "\(llm.name)|m", now: now) }
         // 副池键带池名：显示的副池换了（A → B）不能继承 A 的样本和上周期终值
         let sec = llm.secondaryPoolName
         if llm.secondaryFiveHour != nil { sampleAndFill(&llm.secondaryFiveHour!, key: "\(llm.name)|sec:\(sec)|5h", now: now) }

@@ -4,32 +4,23 @@ import ServiceManagement
 import UserNotifications
 import os
 
-/// 菜单项里的宿主视图：NSMenu 会把鼠标事件转发给菜单项的自定义视图，滚动事件也走这条路。
-/// 与 AppDelegate 里的本地监听器双路并行，谁先收到谁处理。
-final class SwipeHostingView<Content: View>: NSHostingView<Content> {
-    weak var delegateRef: AppDelegate?
-    private let vlog = Logger(subsystem: "com.haifeng.vibegauge", category: "menu")
-
-    override func scrollWheel(with event: NSEvent) {
-        vlog.debug("view scroll dx=\(event.scrollingDeltaX) dy=\(event.scrollingDeltaY)")
-        if delegateRef?.handleScroll(event) == true { return }
-        super.scrollWheel(with: event)
-    }
-}
-
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
     private var timer: Timer?
     private var autoCleanTimer: Timer?
+    private var isMenuOpen = false
 
     private var currentReport = ScanReport()
     private let reportStore = ReportStore(ScanReport())
-    private weak var hostingView: SwipeHostingView<DashboardView>?
+    private weak var hostingView: NSHostingView<DashboardView>?
     private let log = Logger(subsystem: "com.haifeng.vibegauge", category: "menu")
 
     // UserDefaults Keys
     private let autoCleanKey = "autoCleanEnabled"
+    private let quietHoursKey = "quietHoursEnabled"
+    private let quietStartKey = "quietHoursStart"
+    private let quietEndKey = "quietHoursEnd"
 
     var isAutoCleanEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: autoCleanKey) }
@@ -37,6 +28,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UserDefaults.standard.set(newValue, forKey: autoCleanKey)
             setupAutoCleanTimer()
         }
+    }
+
+    var isQuietHoursEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: quietHoursKey) }
+        set { UserDefaults.standard.set(newValue, forKey: quietHoursKey) }
+    }
+    var quietHoursStart: Int {
+        get { max(0, min(23, UserDefaults.standard.object(forKey: quietStartKey) as? Int ?? 23)) }
+        set { UserDefaults.standard.set(max(0, min(23, newValue)), forKey: quietStartKey) }
+    }
+    var quietHoursEnd: Int {
+        get { max(0, min(23, UserDefaults.standard.object(forKey: quietEndKey) as? Int ?? 8)) }
+        set { UserDefaults.standard.set(max(0, min(23, newValue)), forKey: quietEndKey) }
+    }
+
+    /// 判断 `hour` (0...23) 是否落在 `[start, end)` 静默时段内（支持跨午夜，如 23→8）。
+    static func isQuietHour(hour: Int, start: Int, end: Int) -> Bool {
+        let h = ((hour % 24) + 24) % 24
+        let s = ((start % 24) + 24) % 24
+        let e = ((end % 24) + 24) % 24
+        if s == e { return false }
+        return s < e ? (h >= s && h < e) : (h >= s || h < e)
+    }
+
+    private func isCurrentlyQuiet() -> Bool {
+        guard isQuietHoursEnabled else { return false }
+        let hour = Calendar.current.component(.hour, from: Date())
+        return Self.isQuietHour(hour: hour, start: quietHoursStart, end: quietHoursEnd)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -52,6 +71,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DashboardView.migrateTabSelection()
         NetworkScanner.shared.start()
         UsageHistory.shared.start()
+        ProcessScanner.shared.onDiskUpdated = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.isMenuOpen else { return }
+                self.updateStatus(forceFull: true)
+            }
+        }
+        ProcessScanner.shared.onOrcaUpdated = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.isMenuOpen else { return }
+                self.updateStatus(forceFull: true)
+            }
+        }
+        ProcessScanner.shared.prefetchDiskIfNeeded()
         DispatchQueue.global(qos: .utility).async { ProxyManager.shared.syncIfInstalled(); StatuslineBridge.shared.syncIfConnected() }   // 包里脚本更新了就热替换
         updateStatus()
 
@@ -110,13 +142,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastAutoCleanAt = now
         log.notice("自动清理触发：\(reason)")
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let report = ProcessScanner.shared.scan()
+            let report = ProcessScanner.shared.scan(mode: .background)
             // 静默清理更保守：只动「连续两次扫描都是孤儿」的，避开 CLI 正在重启 MCP 的瞬态
             let stable = ProcessScanner.shared.stableOrphans(report.orphans, minSeconds: 120)
             // 扫描要几秒，发信号前再确认一次开关
             if !stable.isEmpty, UserDefaults.standard.bool(forKey: "autoCleanEnabled") {
                 // 进入清理后还要等锁、查端口：发信号前再确认一次开关没被关掉
-                let r = ProcessScanner.shared.killProcesses(stable, shouldProceed: { UserDefaults.standard.bool(forKey: "autoCleanEnabled") })
+                let r = ProcessScanner.shared.killProcesses(stable, requireStartTime: true, shouldProceed: { UserDefaults.standard.bool(forKey: "autoCleanEnabled") })
                 DispatchQueue.main.async {
                     if r.killed > 0 {
                         self?.sendNotification(
@@ -130,7 +162,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func sendNotification(title: String, body: String) {
+    private func sendNotification(title: String, body: String, critical: Bool = false) {
+        if !critical, isCurrentlyQuiet() {
+            log.debug("静默时段跳过普通通知：\(title)")
+            return
+        }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -140,89 +176,118 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UNUserNotificationCenter.current().add(request)
     }
 
-    // MARK: - 触控板左右滑动切 Tab
-    // NSMenu 打开后跑自己的事件循环（NSEventTrackingRunLoopMode），滚动事件不一定会派到菜单项里的视图，
-    // 所以用 app 级本地监听器：菜单开时装、关时卸，横向位移累计过阈值就切 Tab 并吞掉该事件。
-    private var scrollMonitor: Any?
-    private var swipeAccum: CGFloat = 0
-    private var lastSwipeAt: TimeInterval = 0
-    private static let tabCount = 5
-
-    private func installSwipeMonitor() {
-        guard scrollMonitor == nil else { return }
-        swipeAccum = 0
-        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
-            guard let self = self else { return event }
-            self.log.debug("monitor scroll dx=\(event.scrollingDeltaX) dy=\(event.scrollingDeltaY) precise=\(event.hasPreciseScrollingDeltas) phase=\(event.phase.rawValue)")
-            return self.handleScroll(event) ? nil : event
+    // MARK: - 菜单生命周期 & 动静分层调度
+    // 横滑切 Tab 已统一收口在 SwipeScrollView（单一通道、AppKit 自然滚动一致、带 armed 锁、详情页禁用），
+    // 不再在 AppDelegate 挂双路 local scroll monitor。
+    func menuWillOpen(_ menu: NSMenu) {
+        isMenuOpen = true
+        NetworkScanner.shared.setPanelVisible(true)
+        UsageHistory.shared.setPanelVisible(true)
+        reportStore.network = NetworkScanner.shared.snapshot()
+        reportStore.history = UsageHistory.shared.snapshot()
+        panelSyncTimer?.invalidate()
+        let syncTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self, self.isMenuOpen else { return }
+            let net = NetworkScanner.shared.snapshot()
+            if net != self.reportStore.network { self.reportStore.network = net }
+            let hist = UsageHistory.shared.snapshot()
+            if hist != self.reportStore.history { self.reportStore.history = hist }
         }
+        RunLoop.main.add(syncTimer, forMode: .common)
+        panelSyncTimer = syncTimer
+        updateStatus(forceFull: true)
     }
 
-    private func removeSwipeMonitor() {
-        if let m = scrollMonitor { NSEvent.removeMonitor(m) }
-        scrollMonitor = nil
-        swipeAccum = 0
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
+        panelSyncTimer?.invalidate()
+        panelSyncTimer = nil
+        NetworkScanner.shared.setPanelVisible(false)
+        UsageHistory.shared.setPanelVisible(false)
+        hostingView = nil
+        menu.removeAllItems()
     }
-
-    /// 返回 true = 已处理（吞掉事件）
-    fileprivate func handleScroll(_ event: NSEvent) -> Bool {
-        var dx = event.scrollingDeltaX
-        let dy = event.scrollingDeltaY
-        if event.isDirectionInvertedFromDevice { dx = -dx }   // 用户关了「自然滚动」时方向要翻回来
-
-        if event.phase == .began || event.phase == .cancelled { swipeAccum = 0 }
-        guard abs(dx) > abs(dy) * 1.5 else { return false }   // 竖向为主 → 留给内容滚动
-        guard event.momentumPhase == [] else { return true }  // 惯性阶段只吞掉，不再切
-
-        swipeAccum += dx
-        let threshold: CGFloat = event.hasPreciseScrollingDeltas ? 45 : 3
-        let now = Date().timeIntervalSince1970
-        guard abs(swipeAccum) >= threshold, now - lastSwipeAt > 0.3 else { return true }
-
-        let step = swipeAccum < 0 ? 1 : -1                   // 向左滑 = 下一个 Tab（像翻页）
-        swipeAccum = 0
-        lastSwipeAt = now
-        let cur = UserDefaults.standard.integer(forKey: "vg.tab")
-        let next = max(0, min(Self.tabCount - 1, cur + step))
-        if next != cur {
-            UserDefaults.standard.set(next, forKey: "vg.tab")   // @AppStorage 会跟着刷新
-            log.debug("swipe tab \(cur) → \(next)")
-        }
-        return true
-    }
-
-    func menuWillOpen(_ menu: NSMenu) { installSwipeMonitor() }
-    func menuDidClose(_ menu: NSMenu) { removeSwipeMonitor() }
 
     private var isScanning = false
+    private var pendingFullScan = false
+    private var panelSyncTimer: Timer?
 
     @objc func updateStatus() {
+        updateStatus(forceFull: false)
+    }
+
+    func updateStatus(forceFull: Bool) {
         checkForUpdate()                    // 每天一次，没到期直接返回
-        guard !isScanning else { return }   // 首扫可能 4s+，别让 8s 定时器堆积
+        guard !isScanning else {
+            if forceFull { pendingFullScan = true }
+            return
+        }
         isScanning = true
+        reportStore.isScanning = true
+        let mode: ProcessScanner.ScanMode = (isMenuOpen || forceFull || currentReport.totalMemoryGB == 0) ? .full : .background
+        let keepAutoClean = isAutoCleanEnabled
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let report = ProcessScanner.shared.scan()
+            let report = ProcessScanner.shared.scan(mode: mode)
             DispatchQueue.main.async {
-                self?.isScanning = false
-                self?.currentReport = report
-                self?.reportStore.report = report       // 面板开着就跟着刷新
-                self?.renderStatusButton(report: report)
-                self?.reapIfMemoryTight(report)
+                guard let self else { return }
+                var merged = report
+                merged.launchAtLoginEnabled = self.isLaunchAtLoginEnabled()
+                if mode == .background, self.currentReport.scannedAt > 0 {
+                    let prev = self.currentReport
+                    merged.disk = prev.disk
+                    merged.diskTotalAIGB = prev.diskTotalAIGB
+                    merged.diskScanned = prev.diskScanned
+                    merged.npxCacheMB = prev.npxCacheMB
+                    merged.tokens = prev.tokens
+                    merged.cliUsage = prev.cliUsage
+                    merged.sessions = prev.sessions
+                    merged.aiMemory = prev.aiMemory
+                    merged.registeredUsageKeys = prev.registeredUsageKeys
+                    merged.officialCLIStates = prev.officialCLIStates
+                    merged.officialCLIBinaries = prev.officialCLIBinaries
+                    merged.api.coverage = prev.api.coverage
+                    if !keepAutoClean {
+                        merged.activeMCPProcessCount = prev.activeMCPProcessCount
+                        merged.activeMCPTotalMemMB = prev.activeMCPTotalMemMB
+                        merged.orphans = prev.orphans
+                        merged.orphanedGroups = prev.orphanedGroups
+                        merged.allOrphanPids = prev.allOrphanPids
+                        merged.totalOrphanCount = prev.totalOrphanCount
+                        merged.totalOrphanMemMB = prev.totalOrphanMemMB
+                        merged.protected = prev.protected
+                    }
+                }
+                self.isScanning = false
+                self.reportStore.isScanning = false
+                self.currentReport = merged
+                if self.isMenuOpen {
+                    self.reportStore.report = merged
+                    let net = NetworkScanner.shared.snapshot()
+                    if net != self.reportStore.network { self.reportStore.network = net }
+                    let hist = UsageHistory.shared.snapshot()
+                    if hist != self.reportStore.history { self.reportStore.history = hist }
+                }
+                self.renderStatusButton(report: merged)
+                self.reapIfMemoryTight(merged)
+                if self.pendingFullScan {
+                    self.pendingFullScan = false
+                    self.updateStatus(forceFull: true)
+                }
             }
         }
     }
 
     /// 内存已用 ≥85% 且开了自动清理 → 不等 30 分钟，立刻走一次保守巡检
     private func reapIfMemoryTight(_ report: ScanReport) {
-        guard isAutoCleanEnabled, report.totalMemoryGB > 0 else { return }
+        guard isAutoCleanEnabled, report.totalMemoryGB > 0, report.memoryFreeValid else { return }
         let usedPct = max(0, 100 - report.freePercentage)
         guard Self.shouldReapForMemory(usedPct: usedPct, lastCleanAt: lastAutoCleanAt,
                                        now: Date().timeIntervalSince1970) else { return }
         performSilentAutoClean(reason: "内存 \(usedPct)%")
     }
 
-    // MARK: - 芯片框架图标 (内嵌居中数字)
-    private func renderChipFrameImage(percentage: Int) -> NSImage {
+    // MARK: - 芯片框架图标 (内嵌居中数字；采集失败或未就绪时画 "—")
+    private func renderChipFrameImage(percentage: Int?) -> NSImage {
         let width: CGFloat = 25.0
         let height: CGFloat = 22.0
 
@@ -251,19 +316,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             // 3. 内部进度轻量填充
-            let pad: CGFloat = 1.6
-            let maxW = bodyWidth - (pad * 2)
-            let fillW = maxW * CGFloat(percentage) / 100.0
-            if fillW > 1.0 {
-                let fillRect = NSRect(x: bodyX + pad, y: bodyY + pad, width: fillW, height: bodyHeight - (pad * 2))
-                let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 1.6, yRadius: 1.6)
-                NSColor.black.withAlphaComponent(0.22).setFill()
-                fillPath.fill()
+            if let pct = percentage {
+                let pad: CGFloat = 1.6
+                let maxW = bodyWidth - (pad * 2)
+                let fillW = maxW * CGFloat(max(0, min(100, pct))) / 100.0
+                if fillW > 1.0 {
+                    let fillRect = NSRect(x: bodyX + pad, y: bodyY + pad, width: fillW, height: bodyHeight - (pad * 2))
+                    let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: 1.6, yRadius: 1.6)
+                    NSColor.black.withAlphaComponent(0.22).setFill()
+                    fillPath.fill()
+                }
             }
 
-            // 4. 居中数字
-            let text = "\(percentage)"
-            let fontSize: CGFloat = (percentage >= 100) ? 7.2 : 8.5
+            // 4. 居中数字或占位符
+            let text = percentage.map { "\($0)" } ?? "—"
+            let fontSize: CGFloat = ((percentage ?? 0) >= 100) ? 7.2 : 8.5
             let font = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
             let pStyle = NSMutableParagraphStyle()
             pStyle.alignment = .center
@@ -288,13 +355,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func renderStatusButton(report: ScanReport) {
         evaluateExitChanges()
         guard let button = statusItem.button else { return }
-        button.image = renderChipFrameImage(percentage: report.freePercentage)
+        let memValid = report.totalMemoryGB > 0 && report.memoryFreeValid
+        button.image = renderChipFrameImage(percentage: memValid ? report.freePercentage : nil)
         button.imagePosition = .imageOnly
         button.title = ""
         button.attributedTitle = NSAttributedString(string: "")
 
         let signals = report.pressures
-        button.toolTip = ([L("VibeGauge · 内存可用 \(report.freePercentage)%", "VibeGauge · \(report.freePercentage)% memory free"), L("—— 以下为已用 %（越高越紧）——", "— below: % used (higher is tighter) —")]
+        let header = memValid
+            ? L("VibeGauge · 内存可用 \(report.freePercentage)%", "VibeGauge · \(report.freePercentage)% memory free")
+            : L("VibeGauge · 内存暂不可用", "VibeGauge · memory unavailable")
+        button.toolTip = ([header, L("—— 以下为已用 %（越高越紧）——", "— below: % used (higher is tighter) —")]
                           + signals.prefix(8).map { "\($0.short)  \($0.pct)%" + ($0.level > 0 ? "  ⚠︎" : "") }).joined(separator: "\n")
         evaluateThresholds(signals)
         evaluateForecasts(report)
@@ -338,11 +409,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let profile = history.activityProfile(for: l.name)
             let sec = l.secondaryPoolName.isEmpty ? L("副池", "secondary") : l.secondaryPoolName
             windows += [("\(l.id)|5h", l.name, "5h", l.fiveHour, profile), ("\(l.id)|weekly", l.name, L("周", "weekly"), l.sevenDay, profile),
+                        ("\(l.id)|monthly", l.name, L("月", "monthly"), l.monthly, profile),
                         ("\(l.id)|sec5h", l.name, "\(sec) 5h", l.secondaryFiveHour, profile),
                         ("\(l.id)|secweekly", l.name, "\(sec) \(L("周", "weekly"))", l.secondarySevenDay, profile)]
         }
         for p in report.api.providers {
-            windows += [("\(p.id)|5h", p.displayName, "5h", p.fiveHour, nil), ("\(p.id)|weekly", p.displayName, L("周", "weekly"), p.sevenDay, nil)]
+            windows += [("\(p.id)|5h", p.displayName, "5h", p.fiveHour, nil),
+                        ("\(p.id)|weekly", p.displayName, L("周", "weekly"), p.sevenDay, nil),
+                        ("\(p.id)|monthly", p.displayName, L("月", "monthly"), p.monthly, nil)]
         }
         let due = Self.dueForecasts(ForecastCandidate.find(in: windows, now: now), firstSeen: &forecastFirstSeen, notified: notified, now: now)
         for c in due {
@@ -418,7 +492,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 dirty = true
                 sendNotification(
                     title: (s.level >= 2 ? "⛔️ " : "⚠️ ") + "\(s.short) \(s.pct)%",
-                    body: s.detail
+                    body: s.detail,
+                    critical: s.level >= 2
                 )
             } else if s.level == 0, last > 0, s.pct < s.warn - 5 {
                 notifiedLevel[s.key] = 0
@@ -458,7 +533,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
 
-        // 菜单弹出直接用 ≤8s 前的缓存快照，主线程不做任何扫描；之后跟着 reportStore 刷新
+        // 菜单弹出直接用最新缓存快照，主线程不做任何扫描；之后跟着 reportStore 刷新
+        reportStore.report = currentReport
+        reportStore.network = NetworkScanner.shared.snapshot()
+        reportStore.history = UsageHistory.shared.snapshot()
 
         // 面板（Tab 切换，高度随当前 Tab 内容自适应，超过屏幕才滚动）。所有动作都在面板里，菜单只留退出。
         var actions = PanelActions()
@@ -470,11 +548,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.menu.cancelTracking()
             self?.cleanNPXAction()
         }
-        actions.rescan = { [weak self] in self?.updateStatus() }
+        actions.rescan = { [weak self] in self?.updateStatus(forceFull: true) }
+        actions.refreshStats = { [weak self] in
+            UsageHistory.shared.refreshNow()
+            if let self { self.reportStore.history = UsageHistory.shared.snapshot() }
+        }
+        actions.retestNetwork = { [weak self] in
+            NetworkScanner.shared.forceRefresh()
+            if let self { self.reportStore.network = NetworkScanner.shared.snapshot() }
+        }
         actions.setAutoClean = { [weak self] on in self?.isAutoCleanEnabled = on }
         actions.setLaunchAtLogin = { [weak self] on in self?.setLaunchAtLogin(on) }
         actions.setThresholdNotify = { [weak self] on in self?.isThresholdNotifyEnabled = on }
         actions.setExitChangeNotify = { [weak self] on in self?.isExitChangeNotifyEnabled = on }
+        actions.setQuietHours = { [weak self] on in self?.isQuietHoursEnabled = on }
+        actions.setQuietWindow = { [weak self] start, end in
+            self?.quietHoursStart = start
+            self?.quietHoursEnd = end
+        }
         actions.installProxy = { [weak self] in
             self?.menu.cancelTracking()
             self?.installProxy()
@@ -492,6 +583,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         actions.quit = { NSApp.terminate(nil) }
         actions.setQuotaBridge = { [weak self] tool, on in self?.setQuotaBridge(tool, on: on) }
         actions.setPendingHooks = { [weak self] on in self?.setPendingHooks(on) }
+        actions.setCodexRemoteMerge = { [weak self] on in
+            UserDefaults.standard.set(!on, forKey: "codexRemoteMergeDisabled")
+            self?.updateStatus(forceFull: true)
+        }
         actions.addUsageKey = { [weak self] in
             self?.menu.cancelTracking()
             DispatchQueue.main.async { self?.addUsageKey() }
@@ -501,7 +596,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self?.sendNotification(title: L("没有删掉", "Not removed"), body: L("钥匙串拒绝删除这条 key，可在「钥匙串访问」里搜 com.haifeng.vibegauge.usage-key 手动删除",
                                                                                    "Keychain refused to delete the key; search com.haifeng.vibegauge.usage-key in Keychain Access to remove it"))
             }
-            self?.updateStatus()
+            self?.updateStatus(forceFull: true)
         }
         actions.connectCLI = { [weak self] c in
             self?.menu.cancelTracking()
@@ -513,12 +608,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settings: PanelSettings(autoClean: isAutoCleanEnabled,
                                     launchAtLogin: isLaunchAtLoginEnabled(),
                                     thresholdNotify: isThresholdNotifyEnabled,
-                                    exitChangeNotify: isExitChangeNotifyEnabled),
+                                    exitChangeNotify: isExitChangeNotifyEnabled,
+                                    quietHours: isQuietHoursEnabled,
+                                    quietStart: quietHoursStart,
+                                    quietEnd: quietHoursEnd),
             actions: actions
         )
 
-        let hosting = SwipeHostingView(rootView: dashboard)
-        hosting.delegateRef = self
+        let hosting = NSHostingView(rootView: dashboard)
         hosting.frame = NSRect(origin: .zero, size: hosting.fittingSize)
         hostingView = hosting
 
@@ -672,15 +769,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ? L("新开的 Claude Code 会话生效。只记事件类型和时间，不代你批准；原配置已备份为 settings.json.vibegauge-hooks-backup。",
                     "Takes effect in new Claude Code sessions. Only event types and times are recorded; it never answers for you. Settings backed up to settings.json.vibegauge-hooks-backup.")
                 : L("已从 Claude Code 配置里删掉 VibeGauge 的 Hook，其他 Hook 不动。", "VibeGauge's hooks were removed from Claude Code settings; other hooks are untouched.")
+            var failed = false
             do {
                 if on { try StatuslineBridge.shared.connectHooks() } else { try StatuslineBridge.shared.disconnectHooks() }
             } catch {
+                failed = true
                 title = on ? L("开启失败", "Couldn't turn on") : L("关闭失败", "Couldn't turn off")
                 body = error.localizedDescription
             }
             DispatchQueue.main.async {
-                self?.sendNotification(title: title, body: body)
-                self?.updateStatus()
+                self?.sendNotification(title: title, body: body, critical: failed)
+                self?.updateStatus(forceFull: true)
             }
         }
     }
@@ -715,15 +814,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ? L("在 \(name) 里发一条消息，额度就会出现在面板上。原状态栏照常显示，原配置已备份为 settings.json.vibegauge-backup。",
                     "Send a message in \(name) and the quota shows up here. Your status line is unchanged; settings were backed up to settings.json.vibegauge-backup.")
                 : L("\(name) 的状态栏已还原。", "\(name) status line restored.")
+            var failed = false
             do {
                 if on { try StatuslineBridge.shared.connect(tool) } else { try StatuslineBridge.shared.disconnect(tool) }
             } catch {
+                failed = true
                 title = on ? L("连接失败", "Couldn't connect") : L("断开失败", "Couldn't disconnect")
                 body = error.localizedDescription
             }
             DispatchQueue.main.async {
-                self?.sendNotification(title: title, body: body)
-                self?.updateStatus()
+                self?.sendNotification(title: title, body: body, critical: failed)
+                self?.updateStatus(forceFull: true)
             }
         }
     }
@@ -748,8 +849,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             } catch {
-                print("Toggle launch error: \(error)")
+                log.error("切换登录启动失败: \(error.localizedDescription)")
+                sendNotification(
+                    title: L("登录时启动设置失败", "Couldn't update Launch at Login"),
+                    body: error.localizedDescription,
+                    critical: true
+                )
             }
+            updateStatus(forceFull: true)
         }
     }
 

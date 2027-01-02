@@ -4,8 +4,56 @@ import Foundation
 extension ProcessScanner {
     // MARK: 档位（只报数据里真实有的，查不到就说查不到，不猜）
 
+    /// 自动发现本机全部 Claude Code 配置目录（环境变量 / ~/.config/claude-mac / Orca 观测目录 / ~/.claude），去重保序。
+    public static func claudeConfigDirs(home: String, env: [String: String] = ProcessInfo.processInfo.environment) -> [String] {
+        let fm = FileManager.default
+        let stdHome = URL(fileURLWithPath: home).standardizedFileURL.path
+        var raw: [String] = []
+        if home == FileManager.default.homeDirectoryForCurrentUser.path,
+           let envDir = env["CLAUDE_CONFIG_DIR"], !envDir.trimmingCharacters(in: .whitespaces).isEmpty {
+            raw.append(envDir)
+        }
+        raw.append("\(home)/.config/claude-mac")
+        raw.append(contentsOf: orcaObservedClaudeDirs(home: home))
+        raw.append("\(home)/.claude")
+
+        var seen = Set<String>()
+        var out: [String] = []
+        for path in raw {
+            let expanded = (path as NSString).expandingTildeInPath
+            let std = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            guard std.hasPrefix(stdHome + "/") || std == stdHome else { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: std, isDirectory: &isDir), isDir.boolValue else { continue }
+            if seen.insert(std).inserted { out.append(std) }
+        }
+        return out
+    }
+
+    /// 跨全部已发现的 Claude 配置目录寻找最新的 `oauthAccount`（含 `~/.claude.json`）。
+    func activeClaudeAccountJSON() -> (oauth: [String: Any], sourcePath: String)? {
+        let dirs = Self.claudeConfigDirs(home: home, env: env)
+        var candidates: [String] = dirs.map { "\($0)/.claude.json" }
+        candidates.append("\(home)/.claude.json")
+        var seen = Set<String>()
+        var best: (oauth: [String: Any], sourcePath: String, score: Double)? = nil
+        let fm = FileManager.default
+        for p in candidates where seen.insert(p).inserted {
+            guard let json = readJSON(p), let oa = json["oauthAccount"] as? [String: Any] else { continue }
+            let fetchedMs = (oa["profileFetchedAt"] as? NSNumber)?.doubleValue ?? 0
+            let fetchedSec = fetchedMs > 1e12 ? fetchedMs / 1000.0 : fetchedMs
+            let mtime = (try? fm.attributesOfItem(atPath: p)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let score = fetchedSec > 0 ? fetchedSec : mtime
+            if best == nil || score > best!.score {
+                best = (oa, p, score)
+            }
+        }
+        guard let best else { return nil }
+        return (best.oauth, best.sourcePath)
+    }
+
     func getClaudeTier() -> String {
-        if let oa = readJSON("\(home)/.claude.json")?["oauthAccount"] as? [String: Any] {
+        if let oa = activeClaudeAccountJSON()?.oauth {
             let rate = (oa["organizationRateLimitTier"] as? String ?? "").lowercased()   // e.g. default_claude_max_5x
             if rate.contains("max_20x") { return "Max 20x" }
             if rate.contains("max_5x") { return "Max 5x" }
@@ -13,7 +61,7 @@ extension ProcessScanner {
             if rate.contains("enterprise") { return "Enterprise" }
             if rate.contains("team") { return "Team" }
             if rate.contains("pro") { return "Pro" }
-            let orgType = (oa["organizationType"] as? String ?? "").lowercased()          // e.g. claude_max
+            let orgType = (oa["organizationType"] as? String ?? "").lowercased()          // e.g. claude_max / claude_pro
             if orgType.contains("max") { return "Max" }
             if orgType.contains("pro") { return "Pro" }
             if (oa["billingType"] as? String ?? "").contains("subscription") { return L("订阅", "Subscription") }
@@ -39,24 +87,27 @@ extension ProcessScanner {
         }
     }
 
+    /// 从 `~/.codex/auth.json` 的 `id_token` 读取本机套餐类型兜底（不落盘、不外传、不记录明文）。
+    func codexAuthPlanType() -> String {
+        guard let auth = readJSON("\(home)/.codex/auth.json"),
+              let idTok = (auth["tokens"] as? [String: Any])?["id_token"] as? String else { return "" }
+        let segs = idTok.split(separator: ".")
+        guard segs.count >= 2 else { return "" }
+        var payload = String(segs[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        let rem = payload.count % 4
+        if rem > 0 { payload += String(repeating: "=", count: 4 - rem) }
+        guard let d = Data(base64Encoded: payload),
+              let p = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let plan = (p["https://api.openai.com/auth"] as? [String: Any])?["chatgpt_plan_type"] as? String else { return "" }
+        return plan
+    }
+
     /// 套餐优先取会话日志里的 plan_type（不碰认证文件）；近两天没会话时才看 auth.json 的 id_token 声明兜底
     func getCodexTier(sessionPlan: String) -> String {
         if !sessionPlan.isEmpty { return ProcessScanner.codexPlanLabel(sessionPlan) }
+        let authPlan = codexAuthPlanType()
+        if !authPlan.isEmpty { return ProcessScanner.codexPlanLabel(authPlan) }
         if let auth = readJSON("\(home)/.codex/auth.json") {
-            if let idTok = (auth["tokens"] as? [String: Any])?["id_token"] as? String {
-                let segs = idTok.split(separator: ".")
-                if segs.count >= 2 {
-                    var payload = String(segs[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-                    let rem = payload.count % 4
-                    if rem > 0 { payload += String(repeating: "=", count: 4 - rem) }
-                    if let d = Data(base64Encoded: payload),
-                       let p = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                       let plan = (p["https://api.openai.com/auth"] as? [String: Any])?["chatgpt_plan_type"] as? String,
-                       !plan.isEmpty {
-                        return ProcessScanner.codexPlanLabel(plan)
-                    }
-                }
-            }
             let mode = auth["auth_mode"] as? String ?? ""
             if mode == "chatgpt" { return L("ChatGPT 登录", "ChatGPT sign-in") }
             if mode == "api_key" || auth["OPENAI_API_KEY"] != nil { return "API Key" }
@@ -98,22 +149,26 @@ extension ProcessScanner {
     // MARK: 额度（全部带 resets_at + 采集时间）
 
     /// Claude：状态栏截获的 rate_limits（Claude Code 下发的整个对象）+ _captured_at。
-    /// 两个来源取较新的：VibeGauge 自带桥接写 ~/.config/vibegauge/claude-usage.json；自己配过 tee 的写 ~/.claude/claude-usage.json。
+    /// 从全部已发现的配置目录与 VibeGauge 桥接文件中取较新的；单窗口自带 captured_at 时优先使用它。
     /// 目前只有 five_hour / seven_day；若将来出现按模型的窗口键（如 seven_day_fable），自动当副池显示，键名即池名。
-    func readClaudeQuota() -> (fiveHour: QuotaWindow?, sevenDay: QuotaWindow?, extraName: String, extra5h: QuotaWindow?, extraW: QuotaWindow?) {
-        // 采集时间：优先 _captured_at；别人家的 tee 没写这个字段就用文件修改时间，免得永远输给另一个来源
-        let sources = ["\(home)/.config/vibegauge/claude-usage.json", "\(home)/.claude/claude-usage.json"].compactMap { path -> (json: [String: Any], at: Double)? in
+    func readClaudeQuota() -> (fiveHour: QuotaWindow?, sevenDay: QuotaWindow?, extraName: String, extra5h: QuotaWindow?, extraW: QuotaWindow?, sourcePath: String) {
+        var paths = ["\(home)/.config/vibegauge/claude-usage.json"]
+        paths.append(contentsOf: Self.claudeConfigDirs(home: home, env: env).map { "\($0)/claude-usage.json" })
+        paths.append("\(home)/.claude/claude-usage.json")
+        var seen = Set<String>()
+        let sources = paths.filter { seen.insert($0).inserted }.compactMap { path -> (path: String, json: [String: Any], at: Double)? in
             guard let json = readJSON(path) else { return nil }
             let mtime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            return (json, (json["_captured_at"] as? NSNumber)?.doubleValue ?? mtime)
+            return (path, json, (json["_captured_at"] as? NSNumber)?.doubleValue ?? mtime)
         }
-        guard let newest = sources.max(by: { $0.at < $1.at }) else { return (nil, nil, "", nil, nil) }
+        guard let newest = sources.max(by: { $0.at < $1.at }) else { return (nil, nil, "", nil, nil, "") }
         let json = newest.json
         let captured: Double? = newest.at
         func win(_ d: Any?, _ windowSeconds: Double) -> QuotaWindow? {
             guard let d = d as? [String: Any], let used = clampPct(d["used_percentage"] as? NSNumber) else { return nil }
+            let winCaptured = (d["captured_at"] as? NSNumber)?.doubleValue ?? captured
             return QuotaWindow(usedPct: used, resetsAt: (d["resets_at"] as? NSNumber)?.doubleValue,
-                               capturedAt: captured, windowSeconds: windowSeconds)
+                               capturedAt: winCaptured, windowSeconds: windowSeconds)
         }
         var extraName = ""
         var extra5h: QuotaWindow? = nil
@@ -128,7 +183,7 @@ extension ProcessScanner {
             extraName = name
             if k.hasPrefix("five_hour") { extra5h = w } else { extraW = w }
         }
-        return (win(json["five_hour"], 5 * 3600), win(json["seven_day"], 7 * 86400), extraName, extra5h, extraW)
+        return (win(json["five_hour"], 5 * 3600), win(json["seven_day"], 7 * 86400), extraName, extra5h, extraW, newest.path)
     }
 
     // MARK: Codex 额度（按 limit_id 分桶：主桶 "codex"，新版 CLI 另报如 codex_bengalfox/Spark；本机 + 远程合并取最新）
@@ -159,6 +214,15 @@ extension ProcessScanner {
         return Self.isValidSSHHost(raw) ? raw : ""
     }
 
+    /// 设置页一键开关远程合并（不丢失用户配置的 `codexRemoteHost`）。
+    public var codexRemoteMergeEnabled: Bool {
+        !UserDefaults.standard.bool(forKey: "codexRemoteMergeDisabled")
+    }
+
+    public var effectiveCodexRemoteHost: String {
+        codexRemoteMergeEnabled ? codexRemoteHost : ""
+    }
+
     /// 这个值会被拼进 `ssh <host> '...'` 的 shell 命令，所以只放行合法主机名/别名/user@host。
     /// 虽然只有本机用户能写这个 UserDefaults，但拼 shell 就该校验 —— 别给分号和反引号留门。
     public static func isValidSSHHost(_ h: String) -> Bool {
@@ -166,9 +230,10 @@ extension ProcessScanner {
         return h.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$"#, options: .regularExpression) != nil
     }
 
-    public func codexRemoteStatus() -> (host: String, ok: Bool, ageSeconds: Int) {
+    public func codexRemoteStatus() -> (host: String, ok: Bool, ageSeconds: Int?) {
         remoteLock.lock(); defer { remoteLock.unlock() }
-        return (codexRemoteHost, remoteCodex.ok, Int(Date().timeIntervalSince1970 - remoteCodex.at))
+        guard remoteCodex.at > 0 else { return (codexRemoteHost, remoteCodex.ok, nil) }
+        return (codexRemoteHost, remoteCodex.ok, max(0, Int(Date().timeIntervalSince1970 - remoteCodex.at)))
     }
 
     func findRateLimits(_ x: Any) -> [String: Any]? {
@@ -205,9 +270,10 @@ extension ProcessScanner {
             for key in ["primary", "secondary"] {
                 guard let w = rl[key] as? [String: Any], let used = clampPct(w["used_percent"] as? NSNumber) else { continue }
                 let mins = (w["window_minutes"] as? NSNumber)?.intValue ?? 0
+                let isWeekly = mins > 0 ? mins >= 1440 : (key == "secondary")
                 let win = QuotaWindow(usedPct: used, resetsAt: (w["resets_at"] as? NSNumber)?.doubleValue, capturedAt: ts,
-                                      windowSeconds: mins > 0 ? Double(mins) * 60 : (mins >= 1440 ? 7 * 86400 : 5 * 3600))
-                if mins >= 1440 { b.weekly = win } else { b.fiveHour = win }
+                                      windowSeconds: mins > 0 ? Double(mins) * 60 : (isWeekly ? 7 * 86400 : 5 * 3600))
+                if isWeekly { b.weekly = win } else { b.fiveHour = win }
             }
             // 百分比全 null（请求被拒时就是这样）→ 不是有效快照，别覆盖旧的真值
             if b.fiveHour != nil || b.weekly != nil { out.buckets[id] = b }
@@ -224,9 +290,13 @@ extension ProcessScanner {
         return nil
     }
 
-    func mergeNewest(_ into: inout CodexParse, _ src: CodexParse) {
+    static func mergeNewestStatic(_ into: inout CodexParse, _ src: CodexParse) {
         for (id, b) in src.buckets where b.captured > (into.buckets[id]?.captured ?? -1) { into.buckets[id] = b }
         if let h = src.limitHit, h.at > (into.limitHit?.at ?? -1) { into.limitHit = h }
+    }
+
+    func mergeNewest(_ into: inout CodexParse, _ src: CodexParse) {
+        Self.mergeNewestStatic(&into, src)
     }
 
     /// ~/.codex/sessions 下 window 秒内改过的会话文件（修改时间每次实时读）。
@@ -283,46 +353,99 @@ extension ProcessScanner {
         return merged
     }
 
-    /// 远程主机（`codexRemoteHost`，默认关闭）：ssh 拉 48h 内会话文件各自最后一条额度行。
-    /// 60s 节流；失败保留上次结果；不持扫描锁。
+    /// 远程主机（`codexRemoteHost`，默认关闭）：后台异步 ssh 拉 48h 内会话文件各自最后一条额度行。
+    /// 60s 节流 + in-flight 防重入；失败保留上次结果；绝不阻塞扫描或主线程。
     public func refreshRemoteCodexIfDue(force: Bool = false) {
-        let host = codexRemoteHost
+        let host = effectiveCodexRemoteHost
         guard !host.isEmpty else { return }
         let now = Date().timeIntervalSince1970
         remoteLock.lock()
         let due = force || now - remoteCodex.at >= 60
+        guard due, !remoteInFlight else { remoteLock.unlock(); return }
+        remoteInFlight = true
         remoteLock.unlock()
-        guard due else { return }
-        // 每个文件取：最后一条含百分比的行 + 最后一条额度耗尽事件
-        let script = #"for f in $(find ~/.codex/sessions -name "*.jsonl" -mmin -2880 2>/dev/null); do tail -c 262144 "$f" | grep used_percent | tail -1; tail -c 262144 "$f" | grep usage_limit_exceeded | tail -1; done; echo __OK__"#
-        let out = execute("ssh -o BatchMode=yes -o ConnectTimeout=4 -o ServerAliveInterval=5 -- \(host) '\(script)' 2>/dev/null")
-        let ok = out.contains("__OK__")
-        let parsed = ok ? parseCodexText(out, fallbackTime: now) : CodexParse()
-        remoteLock.lock()
-        remoteCodex = ok ? (now, true, parsed) : (now, false, remoteCodex.parsed)
-        remoteLock.unlock()
-        log.notice("remote codex \(host) ok=\(ok) buckets=\(parsed.buckets.count) limitHit=\(parsed.limitHit != nil)")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.remoteLock.lock()
+                self.remoteInFlight = false
+                self.remoteLock.unlock()
+            }
+            // 每个文件取：最后一条含百分比的行 + 最后一条额度耗尽事件
+            let script = #"for f in $(find ~/.codex/sessions -name "*.jsonl" -mmin -2880 2>/dev/null); do tail -c 262144 "$f" | grep used_percent | tail -1; tail -c 262144 "$f" | grep usage_limit_exceeded | tail -1; done; echo __OK__"#
+            let out = self.execBinary("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "ServerAliveInterval=5", "--", host, script], timeout: 12)
+            let ok = out.contains("__OK__")
+            let doneAt = Date().timeIntervalSince1970
+            let parsed = ok ? self.parseCodexText(out, fallbackTime: doneAt) : CodexParse()
+            self.remoteLock.lock()
+            self.remoteCodex = ok ? (doneAt, true, parsed) : (doneAt, false, self.remoteCodex.parsed)
+            self.remoteLock.unlock()
+            self.log.notice("remote codex \(host) ok=\(ok) buckets=\(parsed.buckets.count) limitHit=\(parsed.limitHit != nil)")
+        }
     }
 
     struct CodexSnapshot {
         var primary: CodexBucket?
+        var buckets: [String: CodexBucket]
         var plan: String
         var remoteOK: Bool
+        var remoteMismatch: Bool = false
+        var remotePlan: String = ""
+        var remotePrimary: CodexBucket? = nil
+        var usedOrca: Bool = false
     }
 
-    /// 只展示主桶 "codex"；其他桶（如 codex_bengalfox / Spark）解析出来只为了不被误当主桶，不显示
-    func codexSnapshot() -> CodexSnapshot {
-        var merged = readLocalCodex()
-        remoteLock.lock()
-        let remote = remoteCodex
-        remoteLock.unlock()
-        mergeNewest(&merged, remote.parsed)
-        let plan = merged.buckets.values.sorted { $0.captured > $1.captured }.first { !$0.plan.isEmpty }?.plan ?? ""
+    /// 纯合并逻辑（离线可测）：保护本机账号不被远程不同套餐（如远程主机 Team 覆盖本机 Pro Lite）覆盖。
+    static func mergeCodex(local: CodexParse, localFallbackPlan: String, orca: OrcaReader.CodexReading?,
+                           remote: CodexParse, remoteEnabled: Bool, remoteOK: Bool, now: TimeInterval) -> CodexSnapshot {
+        var merged = local
+        let localSessionPlan = local.buckets.values.sorted { $0.captured > $1.captured }.first { !$0.plan.isEmpty }?.plan ?? ""
+        let localPlan = !localSessionPlan.isEmpty ? localSessionPlan
+            : (!(orca?.planType ?? "").isEmpty ? (orca?.planType ?? "") : localFallbackPlan)
+
+        var usedOrca = false
+        if let orca {
+            let orcaPlanOK = orca.planType.isEmpty || localPlan.isEmpty || orca.planType.lowercased() == localPlan.lowercased()
+            if orcaPlanOK {
+                let existing = merged.buckets["codex"]
+                var b = existing ?? CodexBucket(id: "codex", name: "", fiveHour: nil, weekly: nil,
+                                                plan: !orca.planType.isEmpty ? orca.planType : localPlan, captured: orca.updatedAt)
+                if let ow = orca.weekly, (ow.capturedAt ?? 0) > (b.weekly?.capturedAt ?? -1) {
+                    b.weekly = ow
+                    b.captured = max(b.captured, ow.capturedAt ?? 0)
+                    usedOrca = true
+                }
+                if let ofh = orca.fiveHour, (ofh.capturedAt ?? 0) > (b.fiveHour?.capturedAt ?? -1) {
+                    b.fiveHour = ofh
+                    b.captured = max(b.captured, ofh.capturedAt ?? 0)
+                    usedOrca = true
+                }
+                if usedOrca {
+                    if b.plan.isEmpty { b.plan = !orca.planType.isEmpty ? orca.planType : localPlan }
+                    merged.buckets["codex"] = b
+                }
+            }
+        }
+
+        let remotePlan = remote.buckets.values.sorted { $0.captured > $1.captured }.first { !$0.plan.isEmpty }?.plan ?? ""
+        var remoteMismatch = false
+        var remotePrimary: CodexBucket? = nil
+        if remoteEnabled {
+            if !localPlan.isEmpty && !remotePlan.isEmpty && localPlan.lowercased() != remotePlan.lowercased() {
+                remoteMismatch = true
+                remotePrimary = remote.buckets["codex"]
+            } else {
+                mergeNewestStatic(&merged, remote)
+            }
+        }
+
+        let plan = !remoteMismatch
+            ? (merged.buckets.values.sorted { $0.captured > $1.captured }.first { !$0.plan.isEmpty }?.plan ?? localPlan)
+            : localPlan
         var primary = merged.buckets["codex"]
 
         // 额度耗尽事件比最后一个百分比快照更新 → 真值就是 100%，重置时刻取错误文案里的时间
         if let hit = merged.limitHit, hit.at > (primary?.weekly?.capturedAt ?? -1) {
-            let now = Date().timeIntervalSince1970
             let stillHit = (hit.resetsAt ?? .greatestFiniteMagnitude) > now
             if stillHit {
                 let win = QuotaWindow(usedPct: 100, resetsAt: hit.resetsAt ?? primary?.weekly?.resetsAt, capturedAt: hit.at,
@@ -335,42 +458,74 @@ extension ProcessScanner {
                 }
             }
         }
-        return CodexSnapshot(primary: primary, plan: plan, remoteOK: remote.ok)
+        return CodexSnapshot(primary: primary, buckets: merged.buckets, plan: plan, remoteOK: remoteOK,
+                             remoteMismatch: remoteMismatch, remotePlan: remotePlan, remotePrimary: remotePrimary, usedOrca: usedOrca)
+    }
+
+    /// 只展示主桶 "codex"；其余桶通过 `buckets` 返回给详情页，避免重复解析本机日志
+    func codexSnapshot() -> CodexSnapshot {
+        let local = readLocalCodex()
+        let orcaCodex = readOrcaSnapshot().codex
+        remoteLock.lock()
+        let remote = remoteCodex
+        remoteLock.unlock()
+        return Self.mergeCodex(
+            local: local,
+            localFallbackPlan: codexAuthPlanType(),
+            orca: orcaCodex,
+            remote: remote.parsed,
+            remoteEnabled: !effectiveCodexRemoteHost.isEmpty,
+            remoteOK: remote.ok,
+            now: Date().timeIntervalSince1970
+        )
     }
 
     /// Grok：grok CLI 自己在 ~/.grok/logs/unified.jsonl 记 "billing: fetched credits config"
-    /// （creditUsagePercent = 周额度已用 %，currentPeriod.end = 重置点，subscriptionTier）。文件按 mtime+size 缓存。
+    /// （creditUsagePercent = 周额度已用 %，currentPeriod.end = 重置点，subscriptionTier）。文件按 mtime+size 缓存，上限 16 MB。
+    /// 若 Orca 有更新鲜的 grok 周额度则补全/覆盖。
     func readGrokQuota() -> (weekly: QuotaWindow?, tier: String) {
         let path = "\(home)/.grok/logs/unified.jsonl"
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-              let mod = attrs[.modificationDate] as? Date else { return (nil, "") }
-        let mtime = mod.timeIntervalSince1970
-        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        if let c = grokQuotaCache, c.mtime == mtime, c.size == size { return (c.weekly, c.tier) }
-
-        var weekly: QuotaWindow? = nil
+        var localWeekly: QuotaWindow? = nil
         var tier = ""
-        outer: for maxBytes in [512 * 1024, Int.max] {
-            let text = readTail(path, maxBytes: maxBytes)
-            for l in text.components(separatedBy: "\n").reversed() where l.contains("fetched credits config") {
-                guard let data = l.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let ctx = json["ctx"] as? [String: Any],
-                      let cfg = ctx["config"] as? [String: Any],
-                      let pct = clampPct(cfg["creditUsagePercent"] as? NSNumber) else { continue }
-                let period = cfg["currentPeriod"] as? [String: Any]
-                let pStart = parseISO(period?["start"] as? String)
-                let pEnd = parseISO(period?["end"] as? String)
-                // 周期长度用它自己给的起止算；给不出就不推算（windowSeconds 留 0）
-                weekly = QuotaWindow(usedPct: pct, resetsAt: pEnd, capturedAt: parseISO(json["ts"] as? String),
-                                     windowSeconds: (pStart != nil && pEnd != nil) ? max(0, pEnd! - pStart!) : 0)
-                tier = ctx["subscriptionTier"] as? String ?? ""
-                break outer
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+           let mod = attrs[.modificationDate] as? Date {
+            let mtime = mod.timeIntervalSince1970
+            let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            if let c = grokQuotaCache, c.mtime == mtime, c.size == size {
+                localWeekly = c.weekly
+                tier = c.tier
+            } else {
+                outer: for maxBytes in [512 * 1024, 4 << 20, 16 << 20] {
+                    let text = readTail(path, maxBytes: maxBytes)
+                    for l in text.components(separatedBy: "\n").reversed() where l.contains("fetched credits config") {
+                        guard let data = l.data(using: .utf8),
+                              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let ctx = json["ctx"] as? [String: Any],
+                              let cfg = ctx["config"] as? [String: Any],
+                              let pct = clampPct(cfg["creditUsagePercent"] as? NSNumber) else { continue }
+                        let period = cfg["currentPeriod"] as? [String: Any]
+                        let pStart = parseISO(period?["start"] as? String)
+                        let pEnd = parseISO(period?["end"] as? String)
+                        localWeekly = QuotaWindow(usedPct: pct, resetsAt: pEnd, capturedAt: parseISO(json["ts"] as? String),
+                                                  windowSeconds: (pStart != nil && pEnd != nil) ? max(0, pEnd! - pStart!) : 0)
+                        tier = ctx["subscriptionTier"] as? String ?? ""
+                        break outer
+                    }
+                    if text.utf8.count < maxBytes { break }
+                }
+                grokQuotaCache = (mtime, size, localWeekly, tier)
             }
-            if text.utf8.count < maxBytes { break }
         }
-        grokQuotaCache = (mtime, size, weekly, tier)
-        return (weekly, tier)
+        if let orcaW = readOrcaSnapshot().grok?.weekly {
+            if let lw = localWeekly {
+                if (orcaW.capturedAt ?? 0) > (lw.capturedAt ?? 0) {
+                    localWeekly = orcaW
+                }
+            } else {
+                localWeekly = orcaW
+            }
+        }
+        return (localWeekly, tier)
     }
 
     /// Gemini（Antigravity）：两个池 gemini / 3p，各有 5h 与周窗口。
@@ -393,12 +548,21 @@ extension ProcessScanner {
         }
         ports += [58627, 58628, 58629]
         var seen = Set<Int>()
+        let now = Date().timeIntervalSince1970
+        kimiPortCache = kimiPortCache.filter { now - $0.value.at < 30 }
         for port in ports where (1024...65535).contains(port) && seen.insert(port).inserted {
+            let owned: Bool
+            if let c = kimiPortCache[port], now - c.at < 5 {
+                owned = c.owned
+            } else {
+                owned = Self.portOwnedBySelf(port)
+                kimiPortCache[port] = (now, owned)
+            }
             // token 能访问 kimi web 的全部接口：端口得是自己账号的进程在监听（别的账号抢占端口冒充就拿不到 token），
             // 再用免鉴权的 healthz 确认是 kimi web（响应信封带 request_id），才发 token
-            guard Self.portOwnedBySelf(port), let health = probeLocalJSON("http://127.0.0.1:\(port)/api/v1/healthz") as? [String: Any], health["request_id"] != nil,
+            guard owned, let health = probeLocalJSON("http://127.0.0.1:\(port)/api/v1/healthz") as? [String: Any], health["request_id"] != nil,
                   let json = probeLocalJSON("http://127.0.0.1:\(port)/api/v1/oauth/usage", headers: ["Authorization": "Bearer \(token)"]) else { continue }
-            let r = Self.parseKimiUsage(json, capturedAt: Date().timeIntervalSince1970)
+            let r = Self.parseKimiUsage(json, capturedAt: now)
             return (r.fiveHour, r.week, r.month, "Kimi Code", r.error ?? "", r.extra)
         }
         return (nil, nil, nil, L("已登录", "Signed in"), L("kimi web 没在运行，读不到官方额度", "kimi web is not running; official quota unavailable"), "")
@@ -433,6 +597,12 @@ extension ProcessScanner {
     }
 
     func readGeminiQuota() -> (native5h: QuotaWindow?, nativeW: QuotaWindow?, tp5h: QuotaWindow?, tpW: QuotaWindow?) {
+        let r = readAntigravityQuotaWithAccounts()
+        return (r.native5h, r.nativeW, r.tp5h, r.tpW)
+    }
+
+    /// 合并单会话状态栏额度（agy-quota.json / agy-hud）与 Orca 多账号额度；无 Orca 时无缝回退单会话文件。
+    func readAntigravityQuotaWithAccounts() -> (native5h: QuotaWindow?, nativeW: QuotaWindow?, tp5h: QuotaWindow?, tpW: QuotaWindow?, accounts: [AccountQuota], activeLabel: String) {
         let files = ["\(home)/.config/vibegauge/agy-quota.json", "\(home)/.cache/agy-hud/quota_cache.json"].compactMap { readJSON($0) }
         func win(_ poolName: String, _ key: String) -> QuotaWindow? {
             files.compactMap { json -> QuotaWindow? in
@@ -447,6 +617,47 @@ extension ProcessScanner {
                 )
             }.max { ($0.capturedAt ?? 0) < ($1.capturedAt ?? 0) }
         }
-        return (win("gemini", "5h"), win("gemini", "weekly"), win("3p", "5h"), win("3p", "weekly"))
+        func newer(_ a: QuotaWindow?, _ b: QuotaWindow?) -> QuotaWindow? {
+            switch (a, b) {
+            case (nil, nil): return nil
+            case (let x?, nil): return x
+            case (nil, let y?): return y
+            case (let x?, let y?): return (y.capturedAt ?? 0) > (x.capturedAt ?? 0) ? y : x
+            }
+        }
+
+        var n5 = win("gemini", "5h")
+        var nw = win("gemini", "weekly")
+        var t5 = win("3p", "5h")
+        var tw = win("3p", "weekly")
+
+        let orcaAccounts = readOrcaSnapshot().antigravityAccounts
+        var accounts: [AccountQuota] = orcaAccounts.map { a in
+            AccountQuota(
+                id: a.id,
+                label: a.label,
+                maskedLabel: a.maskedLabel,
+                isActive: a.isActive,
+                authMethod: a.authMethod,
+                fiveHour: a.fiveHour,
+                sevenDay: a.sevenDay,
+                secondaryFiveHour: a.secondaryFiveHour,
+                secondarySevenDay: a.secondarySevenDay,
+                source: "Orca"
+            )
+        }
+        var activeLabel = ""
+        if let idx = accounts.firstIndex(where: \.isActive) {
+            activeLabel = accounts[idx].label
+            n5 = newer(n5, accounts[idx].fiveHour)
+            nw = newer(nw, accounts[idx].sevenDay)
+            t5 = newer(t5, accounts[idx].secondaryFiveHour)
+            tw = newer(tw, accounts[idx].secondarySevenDay)
+            accounts[idx].fiveHour = n5
+            accounts[idx].sevenDay = nw
+            accounts[idx].secondaryFiveHour = t5
+            accounts[idx].secondarySevenDay = tw
+        }
+        return (n5, nw, t5, tw, accounts, activeLabel)
     }
 }
