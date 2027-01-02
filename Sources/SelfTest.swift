@@ -658,7 +658,7 @@ enum SelfTest {
             precondition(rate(prev: UInt64(0), cur: 1, dt: 0) == nil)
             precondition(rate(prev: UInt64(0), cur: 1, dt: .infinity) == nil)
             precondition(rate(prev: Int64(-1), cur: 1, dt: 2) == nil)
-            precondition(ipv6Verdict(traceIP: "149.119.151.8", httpStatus: 200).blocked == true)  // IPv4 映射：走隧道，不是泄漏
+            precondition(ipv6Verdict(traceIP: "203.0.113.8", httpStatus: 200).blocked == true)  // IPv4 映射：走隧道，不是泄漏
             precondition(ipv6Verdict(traceIP: "240e:390::1", httpStatus: 200).blocked == false)
             precondition(ipv6Verdict(traceIP: nil, httpStatus: 0, curlExit: 7).blocked == true, "IPv4 通、IPv6 连不上 = 被挡住")
             precondition(ipv6Verdict(traceIP: nil, httpStatus: 0, curlExit: 28).blocked == true)
